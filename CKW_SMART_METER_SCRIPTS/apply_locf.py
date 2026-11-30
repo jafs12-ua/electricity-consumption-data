@@ -23,7 +23,12 @@ Uso:
 Ejemplos:
     python3 apply_locf.py --limit-files 2 -o /tmp/locf_test
     python3 apply_locf.py ordered_files -w 8
+    python3 apply_locf.py ordered_files --in-place
     python3 apply_locf.py un_archivo.csv -o /tmp/salida --force
+
+Nota: para sobrescribir los CSV de entrada usa --in-place. Pasar -o con el
+mismo directorio de entrada no procesa ningún archivo (se excluyen por ser
+también ficheros de salida).
 
 Nota: --force sobre un CSV ya imputado no recupera los huecos originales;
 recalcula la marca usando los valores que ya tiene. Para volver a imputar, usa
@@ -89,6 +94,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Directorio de destino. Por defecto crea 'locf_files' al mismo nivel "
             "que el CSV o directorio de entrada"
         ),
+    )
+    parser.add_argument(
+        "--in-place", action="store_true", help="Sobrescribe los CSV de entrada",
     )
     parser.add_argument(
         "-w", "--workers", type=int, default=8,
@@ -218,7 +226,7 @@ def process_file(
     input_root: Path,
     output_dir: Path,
     force: bool,
-) -> tuple[bool, str, int, int, int]:
+) -> tuple[bool, str, int, int, int, str | None]:
     """Lee un CSV, imputa los huecos y lo escribe en output_dir."""
     if output_dir:
         relative = csv_path.relative_to(input_root) if input_root.is_dir() else csv_path.name
@@ -226,8 +234,8 @@ def process_file(
     else:
         out_path = csv_path
 
-    if out_path.exists() and not force:
-        return True, "Ya procesado (omitido)", 0, 0, 0
+    if output_dir is not None and out_path.exists() and not force:
+        return True, "Ya procesado (omitido)", 0, 0, 0, None
 
     temp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     try:
@@ -250,13 +258,15 @@ def process_file(
             detail += f", {unfilled:,} sin imputar (serie sin valores reales)"
         if invalid:
             detail += f", {invalid:,} timestamps no válidos (sin imputar)"
-        return True, f"OK ({detail})", imputed, unfilled, invalid
+        # El nombre se aprovecha del invalid ya calculado: sin lecturas extra.
+        invalid_file = csv_path.name if invalid else None
+        return True, f"OK ({detail})", imputed, unfilled, invalid, invalid_file
     except Exception as exc:
         temp_path.unlink(missing_ok=True)
-        return False, f"ERROR: {exc}", 0, 0, 0
+        return False, f"ERROR: {exc}", 0, 0, 0, None
 
 
-def _worker(args: tuple[Path, Path, Path, bool]) -> tuple[bool, str, int, int, int]:
+def _worker(args: tuple[Path, Path, Path, bool]) -> tuple[bool, str, int, int, int, str | None]:
     csv_path, input_root, output_dir, force = args
     return process_file(csv_path, input_root, output_dir, force)
 
@@ -274,6 +284,9 @@ def main() -> int:
     if args.limit_files is not None and args.limit_files < 1:
         print("Error: --limit-files debe ser mayor que 0.")
         return 1
+    if args.in_place and args.output_dir:
+        print("Error: --in-place y -o/--output-dir son incompatibles.")
+        return 1
 
     if target.is_file():
         files = [target]
@@ -290,11 +303,15 @@ def main() -> int:
             key=natural_sort_key,
         )
 
-    output_dir = Path(args.output_dir) if args.output_dir else default_output_dir
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    if target.is_dir():
-        files = [path for path in files if output_dir not in path.parents]
+    # Con --in-place se deja output_dir a None: process_file escribe en el CSV
+    # original usando un temporal, y así no se omite por "ya procesado".
+    output_dir = None if args.in_place else (
+        Path(args.output_dir) if args.output_dir else default_output_dir
+    )
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if target.is_dir():
+            files = [path for path in files if output_dir not in path.parents]
 
     if args.limit_files is not None:
         files = files[: args.limit_files]
@@ -302,15 +319,17 @@ def main() -> int:
         print(f"No se encontraron archivos .csv en '{target}'.")
         return 0
 
-    print(f"Archivos a procesar: {len(files):,}. Destino: {output_dir}", flush=True)
+    destination = "en sitio" if output_dir is None else str(output_dir)
+    print(f"Archivos a procesar: {len(files):,}. Destino: {destination}", flush=True)
 
     tasks = [(path, input_root, output_dir, args.force) for path in files]
     done = errors = total_imputed = total_unfilled = total_invalid = 0
+    invalid_files: list[str] = []
 
     if args.workers > 1 and len(files) > 1:
         with ProcessPoolExecutor(max_workers=args.workers) as executor:
             results = executor.map(_worker, tasks)
-            for index, (path, (success, msg, imputed, unfilled, invalid)) in enumerate(
+            for index, (path, (success, msg, imputed, unfilled, invalid, invalid_file)) in enumerate(
                 zip(files, results), 1
             ):
                 print(f"[{index}/{len(files)}] {path.name} ... {msg}", flush=True)
@@ -321,9 +340,11 @@ def main() -> int:
                 total_imputed += imputed
                 total_unfilled += unfilled
                 total_invalid += invalid
+                if invalid_file:
+                    invalid_files.append(invalid_file)
     else:
         for index, path in enumerate(files, 1):
-            success, msg, imputed, unfilled, invalid = process_file(
+            success, msg, imputed, unfilled, invalid, invalid_file = process_file(
                 path, input_root, output_dir, args.force
             )
             print(f"[{index}/{len(files)}] {path.name} ... {msg}", flush=True)
@@ -334,12 +355,22 @@ def main() -> int:
             total_imputed += imputed
             total_unfilled += unfilled
             total_invalid += invalid
+            if invalid_file:
+                invalid_files.append(invalid_file)
 
     print(
         f"\nFinalizado: {done:,} procesados/omitidos con éxito, {errors:,} errores. "
         f"Valores imputados: {total_imputed:,}. Sin imputar: {total_unfilled:,}. "
-        f"Timestamps no válidos: {total_invalid:,}."
+        f"Timestamps no válidos: {total_invalid:,}.",
+        flush=True,
     )
+    if invalid_files:
+        print(
+            f"\nArchivos con timestamps no válidos ({len(invalid_files):,}):",
+            flush=True,
+        )
+        for name in invalid_files:
+            print(f"  - {name}", flush=True)
     return 0 if errors == 0 else 1
 
 

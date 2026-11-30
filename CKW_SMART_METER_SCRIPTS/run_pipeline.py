@@ -1,4 +1,4 @@
-"""Ejecuta el flujo de datos: parquet, timestamps, ISO, orden y LOCF."""
+"""Ejecuta el flujo de datos: parquet, timestamps, ISO, orden, año ISO completo y LOCF."""
 
 import argparse
 import shlex
@@ -15,6 +15,7 @@ SCRIPTS = {
     "timestamps": BASE / "fix_timestamps.py",
     "iso": BASE / "add_iso_columns.py",
     "order": BASE / "order_by_user.py",
+    "complete": BASE / "fix_timestamps.py",
     "locf": BASE / "apply_locf.py",
 }
 
@@ -22,7 +23,17 @@ SCRIPTS = {
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-dir", default=str(DATA))
-    p.add_argument("--years", nargs="*")
+    p.add_argument(
+        "--years", nargs="*",
+        help=(
+            "Años de datos a procesar. Los valores de 4 dígitos también limitan "
+            "los años ISO que comprueba el paso 'complete'"
+        ),
+    )
+    p.add_argument(
+        "--exclude-years", nargs="+", type=int, default=None,
+        help="Años ISO que no debe comprobar el paso 'complete' (p. ej. 2020)",
+    )
     p.add_argument("--ordered-dir")
     p.add_argument("--locf-dir")
     p.add_argument("--workers", type=int, default=8)
@@ -103,10 +114,13 @@ def main():
             return 1
 
     for d in dirs:
+        # En un CSV diario solo hay un día: aquí solo se reparan timestamps.
+        # La comprobación del año ISO se hace después, por usuario.
         command = [
             python, str(SCRIPTS["timestamps"]), str(d),
             "--in-place", "-w", str(args.workers),
             "--step-minutes", str(args.step_minutes),
+            "--no-fill-gaps",
         ]
         if args.limit_files:
             command += ["--limit-files", str(args.limit_files)]
@@ -131,6 +145,23 @@ def main():
     if args.force:
         command.append("--force")
     if not run("order", command, skip, args.dry_run):
+        return 1
+
+    # Cada CSV de ordered_files contiene un id: se comprueba el año ISO entero
+    # (días, horas y timestamps de 15 en 15) antes de imputar valores.
+    command = [
+        python, str(SCRIPTS["complete"]), str(ordered_dir),
+        "--in-place", "-w", str(args.workers),
+        "--step-minutes", str(args.step_minutes),
+    ]
+    if args.limit_files:
+        command += ["--limit-files", str(args.limit_files)]
+    iso_years = [year for year in (args.years or []) if len(year) == 4 and year.isdigit()]
+    if iso_years:
+        command += ["--years", *iso_years]
+    if args.exclude_years:
+        command += ["--exclude-years", *(str(year) for year in args.exclude_years)]
+    if not run("complete", command, skip, args.dry_run):
         return 1
 
     command = [
