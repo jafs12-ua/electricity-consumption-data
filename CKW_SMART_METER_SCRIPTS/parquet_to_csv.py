@@ -1,8 +1,11 @@
 """
 Convierte archivos .parquet a .csv
 
-Uso:
-    python3 parquet_to_csv.py [ruta_archivo_o_directorio] [opciones]
+Ejemplo:
+    python3 parquet_to_csv.py datos -o csv --delete-source
+    # datos           : .parquet o carpeta a convertir (por defecto: .)
+    # -o csv          : directorio de destino (por defecto: junto al original)
+    # --delete-source : borrar el .parquet tras convertirlo
 """
 
 import sys
@@ -64,7 +67,6 @@ def main():
         success = convert_file(target_path, output_dir, args.delete_source)
         sys.exit(0 if success else 1)
 
-    # Si es un directorio, buscar todos los archivos .parquet recursivamente
     parquet_files = sorted(list(target_path.rglob("*.parquet")))
     if not parquet_files:
         print(f"No se encontraron archivos .parquet en '{target_path}'.")

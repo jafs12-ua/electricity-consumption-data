@@ -1,17 +1,10 @@
-"""
-Añade columnas ISO a los CSV de Elec-tariffs.ie:
+"""Añade weekday, iso_week, iso_year, hora y minutos a los CSV de tarifas."""
 
-    Columnas añadidas:
-  - weekday: Día de la semana en formato ISO
-  - iso_week: Número de semana ISO
-  - iso_year: Año ISO exacto
-  - hora: Hora del día (0 a 23)
-  - minutos: Minuto de la hora (0 a 59)
-
-
-Uso:
-    python3 add_iso_columns.py [ruta] [-o directorio] [-f](para volver a procesar un archivo ya procesado)
-"""
+# Ejemplo:
+#   python3 add_iso_columns.py tarifas -o salida -f
+#   # tarifas  : CSV o carpeta (por defecto: ../Elec-tariffs.ie)
+#   # -o salida : directorio de destino (por defecto: en sitio)
+#   # -f        : reprocesar aunque ya tenga las columnas
 
 import argparse
 from pathlib import Path

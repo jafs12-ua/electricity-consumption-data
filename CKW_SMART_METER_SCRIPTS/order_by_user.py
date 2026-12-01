@@ -1,19 +1,18 @@
-"""
-Agrupa los ficheros diarios (carpeta configurable) en un CSV por usuario.
+"""Agrupa los CSV diarios en un fichero por id."""
 
-Genera ordered_files/<id>.csv con todas las filas de cada id.
-Los días se procesan en orden y los ids ya vienen agrupados, así que
-cada fichero queda cronológico sin necesidad de ordenar.
-
-Uso:
-    python3 order_by_user.py [opciones]
-
-Ejemplos (sitúate en la carpeta que contiene los días, o pasa --input-dir):
-    python3 order_by_user.py --limit-files 2
-    python3 order_by_user.py --input-dir datos --output-dir datos/ordenados --years 2021 2022
-    python3 order_by_user.py --force
-    python3 order_by_user.py --user-id 768c2f018fbbe3910adb700128f8e506
-"""
+# Ejemplo:
+#   python3 order_by_user.py --input-dir datos --output-dir ordenados --years 2021 2022 \
+#       --chunk-rows 500000 --max-open 128 --limit-files 2 --user-id abc \
+#       --progress-every 10 --force
+#   # --input-dir datos       : carpeta con los días (por defecto: .)
+#   # --output-dir ordenados  : carpeta de salida (por defecto: <input-dir>/ordered_files)
+#   # --years 2021 2022       : años a procesar (por defecto: todos)
+#   # --chunk-rows 500000     : filas por bloque (por defecto: 500000)
+#   # --max-open 128          : ficheros de usuario abiertos a la vez (por defecto: 128)
+#   # --limit-files 2         : solo los primeros 2 días, para pruebas
+#   # --user-id abc           : regenerar solo este id
+#   # --progress-every 10     : progreso cada N días (por defecto: 1)
+#   # --force                 : rehacer ficheros existentes
 
 import argparse
 import csv
@@ -31,7 +30,6 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 
-# Sin nombres de carpeta fijos: --input-dir decide dónde están los días.
 DEFAULT_INPUT_DIR = Path(".")
 EXCLUDED_DIRS = {"ordered_files", "locf_files", "fixed_timestamps", "summary", "__pycache__"}
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]+")
@@ -239,13 +237,11 @@ def prepare_output(
     """Prepara la salida y devuelve el pid y los usuarios a omitir."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Borra temporales viejos. No se admiten dos instancias a la vez.
     stale = [p for p in output_dir.glob(".*.tmp") if STALE_TMP.fullmatch(p.name)]
     for path in stale:
         path.unlink(missing_ok=True)
 
     pid = os.getpid()
-    # Los ficheros ya presentes se dan por terminados, salvo con --force.
     skip_users = set() if force else {p.stem for p in output_dir.glob("*.csv")}
     if regenerate_user:
         skip_users.discard(regenerate_user)
@@ -425,7 +421,6 @@ def run(args: argparse.Namespace) -> int:
     started = time.monotonic()
 
     try:
-        # Días en orden: cada usuario queda en orden cronológico.
         for index, path in enumerate(files, 1):
             total_rows += process_day(path, writers, args.chunk_rows)
             year_progress[path.parent.name] += 1
@@ -437,7 +432,6 @@ def run(args: argparse.Namespace) -> int:
                     ),
                     flush=True,
                 )
-        # Renombra solo al final para no dejar ficheros a medias.
         writers.commit()
     except BaseException:
         writers.abort()

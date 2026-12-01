@@ -1,39 +1,13 @@
-"""
-Rellena 'value_kwh' usando 'timestamp'.
+"""Rellena value_kwh con la media de vecinos reales y marca la columna imp."""
 
-Metodo: para cada hueco se toma la observacion real mas cercana anterior y la
-mas cercana posterior, y se escribe su media. Si la vecina inmediata no tiene
-valor se sigue buscando hacia atras/hacia delante la siguiente observacion real
-(el "segundo anterior", etc.). Si solo existe un lado, se usa ese unico valor;
-si no existe ninguno, se deja vacio. Los huecos consecutivos entre dos valores
-reales reciben la misma media.
-
-El orden se deduce de 'timestamp' con orden estable (mergesort), por lo que
-las filas con el mismo timestamp conservan su orden original del CSV. Si
-existe la columna 'id', se aplica por usuario para no mezclar series. Las
-filas con timestamp no válido se dejan intactas y se cuentan al final.
-
-Se añade la columna 'imp' (de imputation):
-    0 = el valor ya estaba escrito (real)
-    1 = el valor se ha imputado (o ya venía marcado por otra imputación)
-
-Uso:
-    python3 apply_locf.py [ruta_archivo_o_directorio] [opciones]
-
-Ejemplos:
-    python3 apply_locf.py --limit-files 2 -o /tmp/locf_test
-    python3 apply_locf.py ordered_files -w 8
-    python3 apply_locf.py ordered_files --in-place
-    python3 apply_locf.py un_archivo.csv -o /tmp/salida --force
-
-Nota: para sobrescribir los CSV de entrada usa --in-place. Pasar -o con el
-mismo directorio de entrada no procesa ningún archivo (se excluyen por ser
-también ficheros de salida).
-
-Nota: --force sobre un CSV ya imputado no recupera los huecos originales;
-recalcula la marca usando los valores que ya tiene. Para volver a imputar, usa
-siempre los CSV originales como entrada.
-"""
+# Ejemplo:
+#   python3 apply_locf.py ordered_files -o locf_files -w 8 --limit-files 2 -f
+#   # ordered_files   : CSV o carpeta de entrada (por defecto: ordered_files)
+#   # -o locf_files   : directorio de salida (por defecto: locf_files junto a la entrada)
+#   # --in-place      : alternativa a -o para sobrescribir la entrada
+#   # -w 8            : procesos en paralelo (por defecto: 8)
+#   # --limit-files 2 : solo los primeros 2 archivos, para pruebas
+#   # -f              : rehacer salidas existentes
 
 import argparse
 import csv
@@ -133,9 +107,6 @@ def apply_locf(
     valid_timestamps = timestamps.notna().to_numpy()
     invalid = int((~valid_timestamps).sum())
 
-    # Los valores reales se conservan como texto: no hay que reformatearlos al
-    # volver a escribir el CSV. Solo se convierten a float los vecinos que se
-    # usan para calcular una media.
     values = df[VALUE_COL].to_numpy(dtype=object).copy()
     values[pd.isna(values)] = ""
     imputed_mask = np.zeros(len(df), dtype=bool)
@@ -157,8 +128,7 @@ def apply_locf(
             unfilled += positions.size
             continue
 
-        # Vecinos reales más cercanos a cada hueco (hacia atrás y adelante):
-        # si el inmediato está vacío se sigue con el siguiente real.
+        # Vecinos reales más cercanos, buscando más allá si están vacíos.
         real = np.flatnonzero(has_value)
         missing = np.flatnonzero(~has_value)
         numbers = np.fromiter(
@@ -190,12 +160,9 @@ def apply_locf(
 
         values[positions] = series
 
-    # Conserva las marcas de imputaciones anteriores (p. ej. timestamps ya
-    # reparados por fix_timestamps.py).
     if previous_flags is not None:
         imputed_mask |= previous_flags
 
-    # df no se reutiliza fuera de aquí: se modifica en sitio.
     result = df
     result[VALUE_COL] = values
     result[FLAG_COL] = imputed_mask.astype("int8")
@@ -258,7 +225,6 @@ def process_file(
             detail += f", {unfilled:,} sin imputar (serie sin valores reales)"
         if invalid:
             detail += f", {invalid:,} timestamps no válidos (sin imputar)"
-        # El nombre se aprovecha del invalid ya calculado: sin lecturas extra.
         invalid_file = csv_path.name if invalid else None
         return True, f"OK ({detail})", imputed, unfilled, invalid, invalid_file
     except Exception as exc:
@@ -303,8 +269,6 @@ def main() -> int:
             key=natural_sort_key,
         )
 
-    # Con --in-place se deja output_dir a None: process_file escribe en el CSV
-    # original usando un temporal, y así no se omite por "ya procesado".
     output_dir = None if args.in_place else (
         Path(args.output_dir) if args.output_dir else default_output_dir
     )

@@ -1,34 +1,26 @@
-"""
-Muestra un CSV de consumos como mapa de calor (heatmap).
+"""Muestra un CSV de consumos como mapa de calor por día y slot de 15 min."""
 
-  - Eje X: cada día, ordenado por (año ISO, semana ISO, día de la semana),
-    con el número de semana ISO (W01, W02, ...) en la parte inferior.
-  - Por defecto se muestra siempre un año ISO completo: se elige el año con
-    más días en el fichero y se completan con gris los días sin datos.
-  - Eje Y: hora del timestamp (00:00 ... 23:00). Cada lectura está fechada al
-    FINAL de su intervalo de 15 min: la primera fila (00:00) incluye el
-    intervalo 23:46–00:00 del día anterior y la última (23:00) termina en
-    23:45, de modo que el gráfico cubre de 23:46 a 23:45.
-  - Color: kWh consumidos en esa hora (suma de las lecturas de 15 min),
-    con paleta amarillo → naranja → rojo. La escala es fija: 0 kWh = amarillo,
-    1 kWh = rojo en todos los archivos (--vmax la cambia; --auto-vmax vuelve
-    al percentil del fichero). Los valores por encima del tope se pintan rojos.
-  - El PNG sigue el estilo de prueba.png: fondo blanco, una sola matriz,
-    colorbar vertical y paleta YlOrRd.
-
-Por defecto genera una imagen PNG en /tmp y la abre directamente en el visor
-de imágenes del sistema (sin HTML ni navegador). Con --save se guarda donde
-quieras y con --html se genera además el HTML interactivo.
-Necesita pandas y Pillow.
-
-Uso:
-    python3 heatmap_kwh.py CKW_SMART_METER/ordered_files/<id>.csv
-    python3 heatmap_kwh.py fichero.csv --save heatmap.png
-    python3 heatmap_kwh.py fichero.csv --html heatmap.html
-    python3 heatmap_kwh.py CKW_SMART_METER/2021/100.csv --id <id> --agg mean
-    python3 heatmap_kwh.py fichero.csv --date-from 2021-01-01 --date-to 2021-06-30
-    python3 heatmap_kwh.py fichero.csv --iso-year 2021   # año ISO completo (364/371 días)
-"""
+# Ejemplo:
+#   python3 heatmap_kwh.py datos/abc.csv --save mapa.png --html mapa.html --no-show \
+#       --png-width 6 --png-height 12 --png-scale 3 --id abc --value-col value_kwh \
+#       --agg mean --date-from 2021-01-01 --date-to 2021-12-31 --iso-year 2021 \
+#       --vmax 2.5 --percentile 95 --cell-width 11 --cell-height 5
+#   # datos/abc.csv         : CSV a visualizar
+#   # --save mapa.png       : guardar PNG (por defecto: temporal en /tmp)
+#   # --html mapa.html      : generar además HTML interactivo
+#   # --no-show             : generar el PNG sin abrir el visor
+#   # --png-width 6         : ancho por día en px (por defecto: 6)
+#   # --png-height 12       : alto por slot de 15 min en px (por defecto: 12)
+#   # --png-scale 3         : sobremuestreo antialiasing (por defecto: x3)
+#   # --id abc              : filtrar por id de contador
+#   # --value-col value_kwh : columna con kWh (por defecto: value_kwh)
+#   # --agg mean            : suma o media al agrupar ids (por defecto: sum)
+#   # --date-from/--date-to : rango de fechas YYYY-MM-DD, inclusivo
+#   # --iso-year 2021       : año ISO completo (por defecto: el de más datos)
+#   # --vmax 2.5            : tope fijo de color (por defecto: --percentile)
+#   # --percentile 95       : percentil para la escala (por defecto: 95)
+#   # --cell-width 11       : ancho por día en el HTML (por defecto: 11)
+#   # --cell-height 5       : alto por slot en el HTML (por defecto: 5)
 
 from __future__ import annotations
 
@@ -48,6 +40,8 @@ import pandas as pd
 TIMESTAMP_COL = "timestamp"
 ID_COL = "id"
 DEFAULT_VALUE_COL = "value_kwh"
+DEFAULT_STEP_MINUTES = 15
+SLOTS_PER_DAY = 24 * 60 // DEFAULT_STEP_MINUTES
 
 # Paleta YlOrRd (amarillo -> naranja -> rojo), como en prueba.png.
 COLORMAP = [
@@ -64,9 +58,17 @@ COLORMAP = [
 NO_DATA_COLOR = (70, 70, 70)
 
 
-def hour_label(hour: int) -> str:
-    """Etiqueta de la hora del timestamp que da nombre a la fila."""
-    return f"{hour:02d}:00"
+def slot_label(slot: int, step_minutes: int = DEFAULT_STEP_MINUTES) -> str:
+    """Etiqueta HH:MM del timestamp real del slot (0 = 00:00, 95 = 23:45 con paso 15)."""
+    total = slot * step_minutes
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def axis_label(slot: int, slots_per_hour: int) -> str | None:
+    """Etiqueta del eje Y: solo en horas exactas del timestamp real."""
+    if slot % slots_per_hour == 0:
+        return f"{slot // slots_per_hour:02d}:00"
+    return None
 
 
 def parse_args() -> argparse.Namespace:
@@ -76,7 +78,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--html", help="Generar también un HTML interactivo en esta ruta")
     p.add_argument("--no-show", action="store_true", help="Generar el PNG pero no abrir el visor")
     p.add_argument("--png-width", type=int, default=6, help="Ancho de cada día en el PNG (por defecto: 6 px)")
-    p.add_argument("--png-height", type=int, default=46, help="Alto de cada hora en el PNG (por defecto: 46 px)")
+    p.add_argument("--png-height", type=int, default=12, help="Alto de cada slot de 15 min en el PNG (por defecto: 12 px)")
     p.add_argument("--png-scale", type=int, default=3, help="Sobremuestreo para antialiasing (por defecto: x3)")
     p.add_argument("--id", dest="meter_id", help="Filtrar por un id de contador (para ficheros con varios ids)")
     p.add_argument("--value-col", default=DEFAULT_VALUE_COL, help="Columna con el consumo en kWh")
@@ -92,23 +94,19 @@ def parse_args() -> argparse.Namespace:
              "Por defecto se elige el año ISO con más datos",
     )
     p.add_argument(
-        "--vmax", type=float, default=1.0,
-        help="Tope de la escala de color: ese valor se pinta rojo (por defecto: 1.0 kWh)",
+        "--vmax", type=float, default=None,
+        help="Tope fijo de la escala de color (kWh). Si se omite, se usa --percentile",
     )
     p.add_argument(
-        "--auto-vmax", action="store_true",
-        help="Ajustar el tope al percentil del fichero en vez de usar --vmax",
-    )
-    p.add_argument(
-        "--percentile", type=float, default=99,
-        help="Percentil usado solo con --auto-vmax (por defecto: 99)",
+        "--percentile", type=float, default=95,
+        help="Percentil usado como upper whisker para la escala (por defecto: 95)",
     )
     p.add_argument("--cell-width", type=int, default=11, help="Ancho de cada día en el HTML (por defecto: 11 px)")
-    p.add_argument("--cell-height", type=int, default=17, help="Alto de cada hora en el HTML (por defecto: 17 px)")
+    p.add_argument("--cell-height", type=int, default=5, help="Alto de cada slot de 15 min en el HTML (por defecto: 5 px)")
     return p.parse_args()
 
 
-def build_hourly_matrix(
+def build_slot_matrix(
     csv_path: Path,
     value_col: str,
     meter_id: str | None,
@@ -116,9 +114,11 @@ def build_hourly_matrix(
     date_from: pd.Timestamp | None,
     date_to: pd.Timestamp | None,
     iso_year: int | None,
+    step_minutes: int = DEFAULT_STEP_MINUTES,
 ) -> tuple[np.ndarray, pd.DataFrame, dict]:
-    """Devuelve (matriz 24 x 364/371, información de días, metadatos).
+    """Devuelve (matriz slots_por_día x 364/371, información de días, metadatos).
 
+    Cada fila es un slot de `step_minutes` minutos (96 filas con 15 min).
     Si iso_year es None, se elige el año ISO con más días presentes en el fichero.
     """
     if not csv_path.is_file():
@@ -156,8 +156,6 @@ def build_hourly_matrix(
     if df.empty:
         raise ValueError("No quedan filas tras aplicar los filtros de fecha/id")
 
-    # Sin --iso-year se elige el año con más días en el fichero (desempate: el
-    # más antiguo), de modo que siempre se muestre un año ISO completo.
     if iso_year is None:
         unique_days = df[[TIMESTAMP_COL]].drop_duplicates()[TIMESTAMP_COL]
         years = unique_days.dt.isocalendar()["year"]
@@ -166,35 +164,35 @@ def build_hourly_matrix(
 
     n_ids = int(df[ID_COL].nunique()) if ID_COL in df.columns else 1
 
-    # Los timestamps repetidos (hora duplicada por el cambio de horario) se
-    # cuentan una sola vez; se promedian las lecturas repetidas de ese instante.
     keys = [TIMESTAMP_COL] + ([ID_COL] if ID_COL in df.columns else [])
     df = df.groupby(keys, as_index=False, sort=False)[value_col].mean()
 
+    slots_per_day = 24 * 60 // step_minutes
     iso = df[TIMESTAMP_COL].dt.isocalendar()
     df["date"] = df[TIMESTAMP_COL].dt.date
-    df["hour"] = df[TIMESTAMP_COL].dt.hour.astype(int)
+    df["slot"] = (
+        df[TIMESTAMP_COL].dt.hour.astype(int) * (60 // step_minutes)
+        + (df[TIMESTAMP_COL].dt.minute.astype(int) // step_minutes)
+    ).astype(int)
     df["iso_year"] = iso["year"].to_numpy(dtype=int)
     df["iso_week"] = iso["week"].to_numpy(dtype=int)
     df["iso_dow"] = iso["day"].to_numpy(dtype=int)
 
-    hourly = df.groupby(["date", "hour", "iso_year", "iso_week", "iso_dow"], as_index=False).agg(
+    by_slot = df.groupby(["date", "slot", "iso_year", "iso_week", "iso_dow"], as_index=False).agg(
         kwh=(value_col, agg)
     )
 
     days = (
-        hourly[["date", "iso_year", "iso_week", "iso_dow"]]
+        by_slot[["date", "iso_year", "iso_week", "iso_dow"]]
         .drop_duplicates("date")
         .sort_values(["iso_year", "iso_week", "iso_dow"])
         .reset_index(drop=True)
     )
     col_of = {day: i for i, day in enumerate(days["date"])}
-    matrix = np.full((24, len(days)), np.nan, dtype=float)
-    for hour, day, kwh in hourly[["hour", "date", "kwh"]].itertuples(index=False, name=None):
-        matrix[int(hour), col_of[day]] = kwh
+    matrix = np.full((slots_per_day, len(days)), np.nan, dtype=float)
+    for slot, day, kwh in by_slot[["slot", "date", "kwh"]].itertuples(index=False, name=None):
+        matrix[int(slot), col_of[day]] = kwh
 
-    # Se completa el año ISO entero (52 o 53 semanas), dejando en gris los días
-    # del año que no aparecen en el fichero.
     last_week = int(date(iso_year, 12, 28).isocalendar().week)
     full_index = pd.date_range(
         date.fromisocalendar(iso_year, 1, 1),
@@ -208,7 +206,7 @@ def build_hourly_matrix(
         "iso_week": full_iso["week"].to_numpy(dtype=int),
         "iso_dow": full_iso["day"].to_numpy(dtype=int),
     })
-    padded = np.full((24, len(full_days)), np.nan, dtype=float)
+    padded = np.full((slots_per_day, len(full_days)), np.nan, dtype=float)
     pos = {d: i for i, d in enumerate(full_days["date"])}
     for j, day in enumerate(days["date"]):
         if day in pos:
@@ -222,6 +220,8 @@ def build_hourly_matrix(
         "agg": agg,
         "iso_year": iso_year,
         "value_col": value_col,
+        "step_minutes": step_minutes,
+        "slots_per_day": slots_per_day,
         "rows": len(df),
         "days": len(days),
         "total_kwh": float(np.nansum(matrix)),
@@ -246,15 +246,13 @@ def css_color(color: tuple[int, int, int]) -> str:
     return f"rgb({color[0]},{color[1]},{color[2]})"
 
 
-def choose_vmax(
-    matrix: np.ndarray, explicit: float, auto: bool, percentile: float
-) -> float:
-    """Escala fija por defecto; --auto-vmax recupera el percentil del fichero."""
-    if not auto:
-        return max(explicit, 1e-12)
+def choose_vmax(matrix: np.ndarray, explicit: float | None, percentile: float) -> float:
+    """Tope de color: vmax manual, o percentil del fichero (upper whisker)."""
     finite = matrix[np.isfinite(matrix)]
+    if explicit is not None:
+        return max(float(explicit), 1e-12)
     if finite.size == 0:
-        return max(explicit, 1e-12)
+        return 1e-12
     return max(float(np.percentile(finite, percentile)), 1e-12)
 
 
@@ -263,18 +261,25 @@ def render_html(
     cell_width: int, cell_height: int,
 ) -> None:
     n_days = len(days)
+    slots_per_day = int(meta["slots_per_day"])
+    step_minutes = int(meta["step_minutes"])
+    slots_per_hour = 60 // step_minutes
     cells: list[str] = []
     for day_i, day in enumerate(days.itertuples(index=False)):
-        for hour in range(24):
-            value = matrix[hour, day_i]
+        for slot in range(slots_per_day):
+            value = matrix[slot, day_i]
             title = (
                 f"{day.date} · ISO {day.iso_year}-W{day.iso_week:02d}-{day.iso_dow} · "
-                f"{hour_label(hour)} · "
+                f"{slot_label(slot, step_minutes)} · "
                 + (f"{value:.3f} kWh" if np.isfinite(value) else "sin datos")
             )
-            cls = "cell week-start" if day.iso_dow == 1 else "cell"
+            cls = ["cell"]
+            if day.iso_dow == 1:
+                cls.append("week-start")
+            if slot % slots_per_hour == 0:
+                cls.append("hour-start")
             cells.append(
-                f'<div class="{cls}" style="background:{css_color(color_of(value, vmax))}" '
+                f'<div class="{" ".join(cls)}" style="background:{css_color(color_of(value, vmax))}" '
                 f'data-tip="{html.escape(title, quote=True)}"></div>'
             )
 
@@ -288,20 +293,26 @@ def render_html(
         )
 
     hour_rows = []
-    for hour in range(24):
-        row_cells = "".join(cells[hour * n_days:(hour + 1) * n_days])
-        hour_rows.append(f'<div class="hour">{hour_label(hour)}</div>{row_cells}')
+    for slot in range(slots_per_day):
+        row_cells = "".join(cells[slot * n_days:(slot + 1) * n_days])
+        label = axis_label(slot, slots_per_hour) or ""
+        hour_rows.append(f'<div class="hour">{label}</div>{row_cells}')
 
     gradient = ", ".join(
         f"{css_color(c)} {p * 100:.0f}%" for p, c in COLORMAP
     )
+    scale_note = (
+        f"escala 0–{vmax:g} kWh (rojo = tope)"
+        if meta.get("vmax_manual")
+        else f"escala 0–p{meta['percentile']:.0f}={vmax:.3f} kWh (valores > p{meta['percentile']:.0f} en rojo)"
+    )
     caption = (
         f"{Path(meta['file']).name} · {meta['first_day']} → {meta['last_day']} · "
         f"{meta['days']} {'día' if meta['days'] == 1 else 'días'} · {meta['total_kwh']:,.1f} kWh en total · "
-        f"eje Y = hora del timestamp (00:00 ... 23:00; de 23:46 a 23:45), "
+        f"eje Y = 96 timestamps reales/día (00:00, 00:15, ..., 23:45; cada {meta['step_minutes']} min), "
         f"eje X = semana ISO (W01, W02, ...; orden cronológico"
         + (f", año ISO {meta['iso_year']} completo" if meta["iso_year"] is not None else "")
-        + f") · escala fija 0–{vmax:g} kWh (rojo = {vmax:g} kWh)"
+        + f") · {scale_note}"
     )
     if meta["n_ids"] > 1 and meta["meter_id"] is None:
         caption += f" · {meta['n_ids']} ids agregados con {meta['agg']} (usa --id para uno solo)"
@@ -321,18 +332,19 @@ def render_html(
   .grid {{ display: grid; grid-template-columns: 52px repeat({n_days}, {cell_width}px);
            grid-auto-rows: {cell_height}px; width: max-content; }}
   .hour {{ position: sticky; left: 0; z-index: 2; background: #fff; color: #333;
-           font-size: 10px; text-align: right; padding-right: 6px; line-height: {cell_height}px; }}
+           font-size: 10px; text-align: right; padding-right: 6px; height: {cell_height}px; overflow: visible; white-space: nowrap; }}
   .cell {{ width: {cell_width}px; height: {cell_height}px; box-sizing: border-box; }}
   .week-start {{ border-left: 1px solid rgba(0,0,0,.45); }}
+  .hour-start {{ border-top: 1px solid rgba(0,0,0,.18); }}
   .week-label {{ font-size: 9px; color: #444; text-align: center; white-space: nowrap; }}
   #tip {{ position: fixed; pointer-events: none; display: none; z-index: 10; padding: 6px 8px;
           background: #fff; border: 1px solid #888; border-radius: 4px; font-size: 11px; }}
 </style>
 </head>
 <body>
-<h1>Heatmap de consumo (kWh por hora)</h1>
+<h1>Heatmap de consumo (kWh por muestra de {meta['step_minutes']} min)</h1>
 <p class="meta">{html.escape(caption)}</p>
-<div class="legend"><span>0</span><div class="bar"></div><span>{vmax:g} kWh</span><span style="margin-left:12px">gris = sin datos</span></div>
+<div class="legend"><span>0</span><div class="bar"></div><span>{vmax:.3g} kWh</span><span style="margin-left:12px">gris = sin datos · &gt; tope = rojo</span></div>
 <div class="scroll"><div class="grid">
 {''.join(hour_rows)}
 <div></div>{''.join(labels)}
@@ -395,8 +407,6 @@ class ScaledDraw:
         return tuple(value / self.scale for value in bbox)
 
     def _scaled_width(self, kwargs):
-        # En coordenadas lógicas, 1 px de grosor debe seguir siendo 1 px tras
-        # reducir la imagen; si no, las líneas finas se diluyen al bajar de escala.
         width = kwargs.pop("width", 1)
         kwargs["width"] = max(1, round(width * self.scale))
         return kwargs
@@ -409,7 +419,7 @@ class ScaledDraw:
 
 
 def render_png(
-    matrix: np.ndarray, days: pd.DataFrame, vmax: float, out_path: Path,
+    matrix: np.ndarray, days: pd.DataFrame, meta: dict, vmax: float, out_path: Path,
     cell_width: int, cell_height: int, title: str, scale: int,
 ) -> None:
     """Dibuja una sola matriz sobre fondo blanco con colorbar vertical."""
@@ -420,14 +430,16 @@ def render_png(
 
     cell_width, cell_height = max(1, cell_width), max(1, cell_height)
     n_days = len(days)
-    heat_w, heat_h = n_days * cell_width, 24 * cell_height
+    slots_per_day = int(meta["slots_per_day"])
+    step_minutes = int(meta["step_minutes"])
+    slots_per_hour = 60 // step_minutes
+    heat_w, heat_h = n_days * cell_width, slots_per_day * cell_height
     left, top = 62, 68
     cbar_gap, cbar_w, cbar_labels_w = 34, 20, 62
     cbar_x = left + heat_w + cbar_gap
     width = cbar_x + cbar_w + cbar_labels_w + 20
     height = top + heat_h + 84
 
-    # Sobremuestreo + fuente TrueType: texto y líneas con anti-aliasing.
     scale = max(1, scale)
     img = Image.new("RGB", (width * scale, height * scale), (255, 255, 255))
     draw = ScaledDraw(img, scale)
@@ -442,19 +454,22 @@ def render_png(
         x = left + i * cell_width
         if day.iso_dow == 1:
             draw.line((x, top, x, top + heat_h), fill=(205, 205, 205))
-        for hour in range(24):
-            y = top + hour * cell_height
+        for slot in range(slots_per_day):
+            y = top + slot * cell_height
             draw.rectangle(
                 (x, y, x + cell_width - 1, y + cell_height - 1),
-                fill=color_of(matrix[hour, i], vmax),
+                fill=color_of(matrix[slot, i], vmax),
             )
 
-    for hour in range(24):
-        y = top + hour * cell_height
-        label = hour_label(hour)
-        tw = draw.textbbox((0, 0), label, font=font_tick)[2]
-        draw.text((left - 8 - tw, y + cell_height // 2 - 6), label, fill=ink, font=font_tick)
-        draw.line((left - 5, y, left, y), fill=(90, 90, 90))
+    for slot in range(slots_per_day):
+        y = top + slot * cell_height
+        label = axis_label(slot, slots_per_hour)
+        if slot % slots_per_hour == 0:
+            draw.line((left, y, left + heat_w, y), fill=(205, 205, 205))
+        if label:
+            tw = draw.textbbox((0, 0), label, font=font_tick)[2]
+            draw.text((left - 8 - tw, y - 5), label, fill=ink, font=font_tick)
+            draw.line((left - 5, y, left, y), fill=(90, 90, 90))
     draw.rectangle((left, top, left + heat_w - 1, top + heat_h - 1), outline=(175, 175, 175))
 
     # Eje X abajo: número de semana ISO centrado bajo cada bloque de 7 días.
@@ -479,7 +494,7 @@ def render_png(
     for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
         y = top + round((1 - frac) * (heat_h - 1))
         draw.line((cbar_x + cbar_w, y, cbar_x + cbar_w + 5, y), fill=ink)
-        draw.text((cbar_x + cbar_w + 8, y - 6), f"{vmax * frac:.2f}", fill=ink, font=font_tick)
+        draw.text((cbar_x + cbar_w + 8, y - 6), f"{vmax * frac:.3g}", fill=ink, font=font_tick)
 
     img = img.resize((width, height), Image.Resampling.LANCZOS)
     img.save(out_path, dpi=(150, 150))
@@ -516,14 +531,16 @@ def main() -> int:
     try:
         date_from = pd.Timestamp(args.date_from) if args.date_from else None
         date_to = pd.Timestamp(args.date_to) if args.date_to else None
-        matrix, days, meta = build_hourly_matrix(
+        matrix, days, meta = build_slot_matrix(
             csv_path, args.value_col, args.meter_id, args.agg, date_from, date_to, args.iso_year
         )
     except (OSError, ValueError, KeyError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    vmax = choose_vmax(matrix, args.vmax, args.auto_vmax, args.percentile)
+    vmax = choose_vmax(matrix, args.vmax, args.percentile)
+    meta["vmax_manual"] = args.vmax is not None
+    meta["percentile"] = args.percentile
     png_path = (
         Path(args.save).expanduser()
         if args.save
@@ -531,9 +548,14 @@ def main() -> int:
     )
     png_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        title = f"Consumo kWh por hora (23:46–23:45) — ISO {meta['iso_year']}"
+        scale_note = (
+            f"tope {vmax:g} kWh"
+            if args.vmax is not None
+            else f"p{args.percentile:.0f}={vmax:.3g} kWh (upper whisker)"
+        )
+        title = f"Consumo kWh por timestamp real cada {meta['step_minutes']} min — ISO {meta['iso_year']} · {scale_note}"
         render_png(
-            matrix, days, vmax, png_path,
+            matrix, days, meta, vmax, png_path,
             args.png_width, args.png_height, title, args.png_scale,
         )
     except RuntimeError as exc:
@@ -543,11 +565,12 @@ def main() -> int:
     print(
         f"Heatmap: {meta['days']} {'día' if meta['days'] == 1 else 'días'} "
         f"({meta['first_day']} → {meta['last_day']}), "
+        f"{meta['slots_per_day']} muestras/día, "
         f"{meta['total_kwh']:,.1f} kWh, "
         + (
-            f"escala automática 0–{vmax:.3f} kWh"
-            if args.auto_vmax
-            else f"escala fija 0–{vmax:g} kWh (rojo = {vmax:g} kWh)"
+            f"escala fija 0–{vmax:g} kWh (rojo = {vmax:g} kWh)"
+            if args.vmax is not None
+            else f"escala p{args.percentile:.0f}=upper whisker 0–{vmax:.3g} kWh (>p{args.percentile:.0f} en rojo)"
         )
     )
     missing_days = [
