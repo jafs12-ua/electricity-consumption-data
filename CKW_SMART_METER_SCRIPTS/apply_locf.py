@@ -1,4 +1,8 @@
-"""Rellena value_kwh con la media de vecinos reales y marca la columna imp."""
+"""Rellena value_kwh con la media de vecinos reales y marca la columna imp.
+
+El contador de imputaciones incluye solo las celdas vacías rellenadas en esta
+ejecución; las que ya tenían imp=1 se cuentan aparte como 'ya imputadas'.
+"""
 
 # Ejemplo:
 #   python3 apply_locf.py ordered_files -o locf_files -w 8 --limit-files 2 -f
@@ -53,7 +57,10 @@ def natural_sort_key(path: Path) -> list[int | str]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Rellena value_kwh con la media de los vecinos y añade la columna imp"
+        description=(
+            "Rellena value_kwh con la media de los vecinos y añade la columna imp. "
+            "Cuenta por separado las imputaciones nuevas y las ya imputadas"
+        )
     )
     parser.add_argument(
         "path",
@@ -96,8 +103,8 @@ def group_positions(df: pd.DataFrame) -> list[np.ndarray]:
 
 def apply_locf(
     df: pd.DataFrame, previous_flags: np.ndarray | None = None
-) -> tuple[pd.DataFrame, int, int, int]:
-    """Devuelve DataFrame, imputadas, sin imputar y timestamps no válidos."""
+) -> tuple[pd.DataFrame, int, int, int, int]:
+    """Devuelve DataFrame, nuevas, previas, sin imputar y timestamps no válidos."""
     required = {TIMESTAMP_COL, VALUE_COL}
     missing_cols = required - set(df.columns)
     if missing_cols:
@@ -160,13 +167,16 @@ def apply_locf(
 
         values[positions] = series
 
+    new_imputed = int(imputed_mask.sum())
+    previous_imputed = int(np.count_nonzero(previous_flags)) if previous_flags is not None else 0
+
     if previous_flags is not None:
         imputed_mask |= previous_flags
 
     result = df
     result[VALUE_COL] = values
     result[FLAG_COL] = imputed_mask.astype("int8")
-    return result, int(imputed_mask.sum()), unfilled, invalid
+    return result, new_imputed, previous_imputed, unfilled, invalid
 
 
 def write_csv(df: pd.DataFrame, path: Path) -> None:
@@ -193,7 +203,7 @@ def process_file(
     input_root: Path,
     output_dir: Path,
     force: bool,
-) -> tuple[bool, str, int, int, int, str | None]:
+) -> tuple[bool, str, int, int, int, int, str | None]:
     """Lee un CSV, imputa los huecos y lo escribe en output_dir."""
     if output_dir:
         relative = csv_path.relative_to(input_root) if input_root.is_dir() else csv_path.name
@@ -216,23 +226,32 @@ def process_file(
             )
             df = df.drop(columns=[FLAG_COL])
 
-        filled, imputed, unfilled, invalid = apply_locf(df, previous_flags)
+        filled, new_imputed, previous_imputed, unfilled, invalid = apply_locf(
+            df, previous_flags
+        )
         write_csv(filled, temp_path)
         temp_path.replace(out_path)
 
-        detail = f"{len(filled):,} filas, {imputed:,} imputadas"
+        detail = f"{len(filled):,} filas, {new_imputed:,} nuevas imputadas"
+        if previous_imputed:
+            detail += f", {previous_imputed:,} ya imputadas"
         if unfilled:
             detail += f", {unfilled:,} sin imputar (serie sin valores reales)"
         if invalid:
             detail += f", {invalid:,} timestamps no válidos (sin imputar)"
         invalid_file = csv_path.name if invalid else None
-        return True, f"OK ({detail})", imputed, unfilled, invalid, invalid_file
+        return (
+            True, f"OK ({detail})", new_imputed, previous_imputed,
+            unfilled, invalid, invalid_file,
+        )
     except Exception as exc:
         temp_path.unlink(missing_ok=True)
-        return False, f"ERROR: {exc}", 0, 0, 0, None
+        return False, f"ERROR: {exc}", 0, 0, 0, 0, None
 
 
-def _worker(args: tuple[Path, Path, Path, bool]) -> tuple[bool, str, int, int, int, str | None]:
+def _worker(
+    args: tuple[Path, Path, Path, bool],
+) -> tuple[bool, str, int, int, int, int, str | None]:
     csv_path, input_root, output_dir, force = args
     return process_file(csv_path, input_root, output_dir, force)
 
@@ -287,36 +306,39 @@ def main() -> int:
     print(f"Archivos a procesar: {len(files):,}. Destino: {destination}", flush=True)
 
     tasks = [(path, input_root, output_dir, args.force) for path in files]
-    done = errors = total_imputed = total_unfilled = total_invalid = 0
+    done = errors = total_new = total_previous = total_unfilled = total_invalid = 0
     invalid_files: list[str] = []
 
     if args.workers > 1 and len(files) > 1:
         with ProcessPoolExecutor(max_workers=args.workers) as executor:
             results = executor.map(_worker, tasks)
-            for index, (path, (success, msg, imputed, unfilled, invalid, invalid_file)) in enumerate(
-                zip(files, results), 1
-            ):
+            for index, (
+                path,
+                (success, msg, new_imputed, previous_imputed, unfilled, invalid, invalid_file),
+            ) in enumerate(zip(files, results), 1):
                 print(f"[{index}/{len(files)}] {path.name} ... {msg}", flush=True)
                 if success:
                     done += 1
                 else:
                     errors += 1
-                total_imputed += imputed
+                total_new += new_imputed
+                total_previous += previous_imputed
                 total_unfilled += unfilled
                 total_invalid += invalid
                 if invalid_file:
                     invalid_files.append(invalid_file)
     else:
         for index, path in enumerate(files, 1):
-            success, msg, imputed, unfilled, invalid, invalid_file = process_file(
-                path, input_root, output_dir, args.force
+            success, msg, new_imputed, previous_imputed, unfilled, invalid, invalid_file = (
+                process_file(path, input_root, output_dir, args.force)
             )
             print(f"[{index}/{len(files)}] {path.name} ... {msg}", flush=True)
             if success:
                 done += 1
             else:
                 errors += 1
-            total_imputed += imputed
+            total_new += new_imputed
+            total_previous += previous_imputed
             total_unfilled += unfilled
             total_invalid += invalid
             if invalid_file:
@@ -324,7 +346,8 @@ def main() -> int:
 
     print(
         f"\nFinalizado: {done:,} procesados/omitidos con éxito, {errors:,} errores. "
-        f"Valores imputados: {total_imputed:,}. Sin imputar: {total_unfilled:,}. "
+        f"Nuevas imputaciones: {total_new:,}. Ya imputadas: {total_previous:,}. "
+        f"Sin imputar: {total_unfilled:,}. "
         f"Timestamps no válidos: {total_invalid:,}.",
         flush=True,
     )
