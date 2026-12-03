@@ -68,7 +68,10 @@ def axis_label(slot: int, slots_per_hour: int) -> str | None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description="Show a consumption CSV as a heatmap by day and 15-minute slot.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("csv_path", help="Path to the .csv file to visualize")
     p.add_argument("--save", help="Save the PNG to this path (default: temporary file in /tmp)")
     p.add_argument("--html", help="Also generate an interactive HTML file at this path")
@@ -255,7 +258,7 @@ def render_html(
                 f'data-tip="{html.escape(title, quote=True)}"></div>'
             )
 
-    # X-axis label: ISO week number, centered on each week.
+    # Etiqueta del eje X: número de semana ISO, centrado en cada semana.
     labels = []
     for start in range(0, n_days, 7):
         span = min(7, n_days - start)
@@ -444,7 +447,7 @@ def render_png(
             draw.line((left - 5, y, left, y), fill=(90, 90, 90))
     draw.rectangle((left, top, left + heat_w - 1, top + heat_h - 1), outline=(175, 175, 175))
 
-    # X axis at the bottom: ISO week number centered under each 7-day block.
+    # Eje X abajo: número de semana ISO centrado bajo cada bloque de 7 días.
     for start in range(0, n_days, 7):
         span = min(7, n_days - start)
         label = f"W{int(days.iloc[start]['iso_week']):02d}"
@@ -458,7 +461,7 @@ def render_png(
         fill=muted, font=font_tick,
     )
 
-    # Vertical normalized colorbar 0-1: 1 at the top (red), 0 at the bottom (yellow).
+    # Barra de color vertical normalizada 0-1: arriba 1 (rojo), abajo 0 (amarillo).
     for y in range(heat_h):
         norm = 1 - y / max(heat_h - 1, 1)
         draw.line((cbar_x, top + y, cbar_x + cbar_w, top + y), fill=color_of(norm * vmax, vmax))
@@ -475,7 +478,7 @@ def render_png(
 
 
 def show_image(path: Path) -> bool:
-    """Open the image with the system's default viewer."""
+    """Abre la imagen con el visor por defecto del sistema."""
     system = platform.system()
     if system == "Windows":
         command = ["cmd", "/c", "start", "", str(path)]
@@ -490,7 +493,7 @@ def show_image(path: Path) -> bool:
         subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
     except OSError:
-        try:  # last resort: let Pillow try its own viewer
+        try:  # último recurso: deja que Pillow pruebe su propio visor
             from PIL import Image
             Image.open(path).show()
             return True
@@ -503,18 +506,12 @@ def main() -> int:
     csv_path = Path(args.csv_path).expanduser()
 
     try:
-        date_from = pd.Timestamp(args.date_from) if args.date_from else None
-        date_to = pd.Timestamp(args.date_to) if args.date_to else None
-        matrix, days, meta = build_slot_matrix(
-            csv_path, args.value_col, args.meter_id, args.agg, date_from, date_to, args.iso_year
-        )
+        matrix, days, meta = build_slot_matrix(csv_path, args.iso_year)
     except (OSError, ValueError, KeyError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    vmax = choose_vmax(matrix, args.vmax, args.percentile)
-    meta["vmax_manual"] = args.vmax is not None
-    meta["percentile"] = args.percentile
+    vmax = choose_vmax(matrix)
     png_path = (
         Path(args.save).expanduser()
         if args.save
@@ -522,17 +519,10 @@ def main() -> int:
     )
     png_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        reference = (
-            f"cap {vmax:.3g} kWh"
-            if args.vmax is not None
-            else f"p{args.percentile:.0f}={vmax:.3g} kWh"
-        )
+        reference = f"p{PERCENTILE}={vmax:.3g} kWh"
         scale_note = f"normalized scale 0–1 ({reference} = 1)"
         title = f"kWh consumption per real timestamp every {meta['step_minutes']} min — ISO {meta['iso_year']} · {scale_note}"
-        render_png(
-            matrix, days, meta, vmax, png_path,
-            args.png_width, args.png_height, title, args.png_scale,
-        )
+        render_png(matrix, days, meta, vmax, png_path, title)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -542,11 +532,7 @@ def main() -> int:
         f"({meta['first_day']} → {meta['last_day']}), "
         f"{meta['slots_per_day']} samples/day, "
         f"{meta['total_kwh']:,.1f} kWh, "
-        + (
-            f"normalized scale 0–1 (cap {vmax:.3g} kWh = 1; ≥ cap in red)"
-            if args.vmax is not None
-            else f"normalized scale 0–1 (p{args.percentile:.0f}={vmax:.3g} kWh = 1; ≥ p{args.percentile:.0f} in red)"
-        )
+        f"normalized scale 0–1 (p{PERCENTILE}={vmax:.3g} kWh = 1; ≥ p{PERCENTILE} in red)"
     )
     missing_days = [
         str(days.iloc[i]["date"])
@@ -571,7 +557,7 @@ def main() -> int:
     if args.html:
         html_path = Path(args.html).expanduser()
         html_path.parent.mkdir(parents=True, exist_ok=True)
-        render_html(matrix, days, meta, vmax, html_path, args.cell_width, args.cell_height)
+        render_html(matrix, days, meta, vmax, html_path)
         print(f"HTML: {html_path}")
     return 0
 
