@@ -1,26 +1,15 @@
 """Muestra un CSV de consumos como mapa de calor por día y slot de 15 min."""
 
 # Ejemplo:
-#   python3 heatmap_kwh.py datos/abc.csv --save mapa.png --html mapa.html --no-show \
-#       --png-width 6 --png-height 12 --png-scale 3 --id abc --value-col value_kwh \
-#       --agg mean --date-from 2021-01-01 --date-to 2021-12-31 --iso-year 2021 \
-#       --vmax 2.5 --percentile 95 --cell-width 11 --cell-height 5
-#   # datos/abc.csv         : CSV a visualizar
-#   # --save mapa.png       : guardar PNG (por defecto: temporal en /tmp)
-#   # --html mapa.html      : generar además HTML interactivo
-#   # --no-show             : generar el PNG sin abrir el visor
-#   # --png-width 6         : ancho por día en px (por defecto: 6)
-#   # --png-height 12       : alto por slot de 15 min en px (por defecto: 12)
-#   # --png-scale 3         : sobremuestreo antialiasing (por defecto: x3)
-#   # --id abc              : filtrar por id de contador
-#   # --value-col value_kwh : columna con kWh (por defecto: value_kwh)
-#   # --agg mean            : suma o media al agrupar ids (por defecto: sum)
-#   # --date-from/--date-to : rango de fechas YYYY-MM-DD, inclusivo
-#   # --iso-year 2021       : año ISO completo (por defecto: el de más datos)
-#   # --vmax 2.5            : tope fijo de color (por defecto: --percentile)
-#   # --percentile 95       : percentil para la escala (por defecto: 95)
-#   # --cell-width 11       : ancho por día en el HTML (por defecto: 11)
-#   # --cell-height 5       : alto por slot en el HTML (por defecto: 5)
+#   python3 heatmap_kwh.py datos/abc.csv --save mapa.png --html mapa.html \
+#       --no-show --iso-year 2021
+#   # datos/abc.csv    : CSV a visualizar
+#   # --save mapa.png  : guardar el PNG (por defecto: temporal en /tmp)
+#   # --html mapa.html : generar además el HTML interactivo
+#   # --no-show        : generar el PNG sin abrir el visor
+#   # --iso-year 2021  : año ISO a mostrar (2021 o 2022; por defecto, el de más datos)
+#   #                    la barra de color muestra el valor normalizado 0-1:
+#   #                    real/p95, recortado en 1 (el tooltip sigue mostrando kWh)
 
 from __future__ import annotations
 
@@ -42,6 +31,13 @@ ID_COL = "id"
 DEFAULT_VALUE_COL = "value_kwh"
 DEFAULT_STEP_MINUTES = 15
 SLOTS_PER_DAY = 24 * 60 // DEFAULT_STEP_MINUTES
+AGG = "sum"
+PERCENTILE = 95
+PNG_WIDTH = 6
+PNG_HEIGHT = 12
+PNG_SCALE = 3
+CELL_WIDTH = 11
+CELL_HEIGHT = 5
 
 # Paleta YlOrRd (amarillo -> naranja -> rojo), como en prueba.png.
 COLORMAP = [
@@ -73,88 +69,52 @@ def axis_label(slot: int, slots_per_hour: int) -> str | None:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("csv_path", help="Ruta al fichero .csv a visualizar")
-    p.add_argument("--save", help="Guardar el PNG en esta ruta (por defecto: fichero temporal en /tmp)")
-    p.add_argument("--html", help="Generar también un HTML interactivo en esta ruta")
-    p.add_argument("--no-show", action="store_true", help="Generar el PNG pero no abrir el visor")
-    p.add_argument("--png-width", type=int, default=6, help="Ancho de cada día en el PNG (por defecto: 6 px)")
-    p.add_argument("--png-height", type=int, default=12, help="Alto de cada slot de 15 min en el PNG (por defecto: 12 px)")
-    p.add_argument("--png-scale", type=int, default=3, help="Sobremuestreo para antialiasing (por defecto: x3)")
-    p.add_argument("--id", dest="meter_id", help="Filtrar por un id de contador (para ficheros con varios ids)")
-    p.add_argument("--value-col", default=DEFAULT_VALUE_COL, help="Columna con el consumo en kWh")
+    p.add_argument("csv_path", help="Path to the .csv file to visualize")
+    p.add_argument("--save", help="Save the PNG to this path (default: temporary file in /tmp)")
+    p.add_argument("--html", help="Also generate an interactive HTML file at this path")
+    p.add_argument("--no-show", action="store_true", help="Generate the PNG without opening the viewer")
     p.add_argument(
-        "--agg", choices=("sum", "mean"), default="sum",
-        help="Cómo agregar varios ids en la misma hora: suma o media (por defecto: sum)",
+        "--iso-year", type=int, choices=(2021, 2022),
+        help="ISO year to show: 2021 or 2022. "
+             "By default, the ISO year with the most data is used",
     )
-    p.add_argument("--date-from", help="Fecha mínima (YYYY-MM-DD), inclusive")
-    p.add_argument("--date-to", help="Fecha máxima (YYYY-MM-DD), inclusive")
-    p.add_argument(
-        "--iso-year", type=int,
-        help="Año ISO a mostrar (p. ej. 2021: 2021-01-04 ... 2022-01-02). "
-             "Por defecto se elige el año ISO con más datos",
-    )
-    p.add_argument(
-        "--vmax", type=float, default=None,
-        help="Tope fijo de la escala de color (kWh). Si se omite, se usa --percentile",
-    )
-    p.add_argument(
-        "--percentile", type=float, default=95,
-        help="Percentil usado como upper whisker para la escala (por defecto: 95)",
-    )
-    p.add_argument("--cell-width", type=int, default=11, help="Ancho de cada día en el HTML (por defecto: 11 px)")
-    p.add_argument("--cell-height", type=int, default=5, help="Alto de cada slot de 15 min en el HTML (por defecto: 5 px)")
     return p.parse_args()
 
 
 def build_slot_matrix(
-    csv_path: Path,
-    value_col: str,
-    meter_id: str | None,
-    agg: str,
-    date_from: pd.Timestamp | None,
-    date_to: pd.Timestamp | None,
-    iso_year: int | None,
-    step_minutes: int = DEFAULT_STEP_MINUTES,
+    csv_path: Path, iso_year: int | None,
 ) -> tuple[np.ndarray, pd.DataFrame, dict]:
     """Devuelve (matriz slots_por_día x 364/371, información de días, metadatos).
 
     Cada fila es un slot de `step_minutes` minutos (96 filas con 15 min).
     Si iso_year es None, se elige el año ISO con más días presentes en el fichero.
     """
+    value_col = DEFAULT_VALUE_COL
+    step_minutes = DEFAULT_STEP_MINUTES
+
     if not csv_path.is_file():
-        raise FileNotFoundError(f"No existe el fichero: {csv_path}")
+        raise FileNotFoundError(f"File not found: {csv_path}")
 
     wanted = {TIMESTAMP_COL, value_col, ID_COL}
     df = pd.read_csv(csv_path, usecols=lambda c: c in wanted, low_memory=False)
     if TIMESTAMP_COL not in df.columns:
-        raise ValueError(f"Falta la columna '{TIMESTAMP_COL}' en {csv_path}")
+        raise ValueError(f"Missing column '{TIMESTAMP_COL}' in {csv_path}")
     if value_col not in df.columns:
-        raise ValueError(f"Falta la columna '{value_col}' en {csv_path}")
+        raise ValueError(f"Missing column '{value_col}' in {csv_path}")
 
     ts = pd.to_datetime(df[TIMESTAMP_COL], errors="coerce")
     df = df.loc[ts.notna()].copy()
     df[TIMESTAMP_COL] = ts[ts.notna()]
     df[value_col] = pd.to_numeric(df[value_col], errors="coerce")
 
-    if meter_id is not None:
-        if ID_COL not in df.columns:
-            raise ValueError(f"Falta la columna '{ID_COL}' para filtrar por --id")
-        df = df[df[ID_COL].astype(str) == meter_id]
-        if df.empty:
-            raise ValueError(f"No hay filas para el id '{meter_id}'")
-
     if iso_year is not None:
         years = df[TIMESTAMP_COL].dt.isocalendar()["year"].to_numpy()
         df = df[years == iso_year]
         if df.empty:
-            raise ValueError(f"No hay filas del año ISO {iso_year}")
+            raise ValueError(f"No rows for ISO year {iso_year}")
 
-    if date_from is not None:
-        df = df[df[TIMESTAMP_COL] >= date_from]
-    if date_to is not None:
-        df = df[df[TIMESTAMP_COL] <= date_to + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)]
     if df.empty:
-        raise ValueError("No quedan filas tras aplicar los filtros de fecha/id")
+        raise ValueError("No rows left after filtering")
 
     if iso_year is None:
         unique_days = df[[TIMESTAMP_COL]].drop_duplicates()[TIMESTAMP_COL]
@@ -179,7 +139,7 @@ def build_slot_matrix(
     df["iso_dow"] = iso["day"].to_numpy(dtype=int)
 
     by_slot = df.groupby(["date", "slot", "iso_year", "iso_week", "iso_dow"], as_index=False).agg(
-        kwh=(value_col, agg)
+        kwh=(value_col, AGG)
     )
 
     days = (
@@ -215,9 +175,9 @@ def build_slot_matrix(
 
     meta = {
         "file": str(csv_path),
-        "meter_id": meter_id,
+        "meter_id": None,
         "n_ids": n_ids,
-        "agg": agg,
+        "agg": AGG,
         "iso_year": iso_year,
         "value_col": value_col,
         "step_minutes": step_minutes,
@@ -231,10 +191,18 @@ def build_slot_matrix(
     return matrix, days, meta
 
 
-def color_of(value: float, vmax: float) -> tuple[int, int, int]:
+def normalized_value(value: float, vmax: float) -> float:
+    """Normaliza un kWh a 0-1 usando vmax (kWh) como techo; > vmax se recorta a 1."""
     if not np.isfinite(value):
+        return float("nan")
+    return min(max(value / vmax, 0.0), 1.0) if vmax > 0 else 0.0
+
+
+def color_of(value: float, vmax: float) -> tuple[int, int, int]:
+    """Color de un valor kWh: se normaliza a 0-1 solo para la visualización."""
+    t = normalized_value(value, vmax)
+    if not np.isfinite(t):
         return NO_DATA_COLOR
-    t = min(max(value / vmax, 0.0), 1.0) if vmax > 0 else 0.0
     for (p0, c0), (p1, c1) in zip(COLORMAP, COLORMAP[1:]):
         if t <= p1:
             f = (t - p0) / (p1 - p0)
@@ -246,20 +214,21 @@ def css_color(color: tuple[int, int, int]) -> str:
     return f"rgb({color[0]},{color[1]},{color[2]})"
 
 
-def choose_vmax(matrix: np.ndarray, explicit: float | None, percentile: float) -> float:
-    """Tope de color: vmax manual, o percentil del fichero (upper whisker)."""
+def choose_vmax(matrix: np.ndarray) -> float:
+    """Tope en kWh usado para normalizar: percentil del fichero (upper whisker).
+
+    El valor devuelto sigue estando en kWh; la normalización a 0-1 ocurre solo al colorear.
+    """
     finite = matrix[np.isfinite(matrix)]
-    if explicit is not None:
-        return max(float(explicit), 1e-12)
     if finite.size == 0:
         return 1e-12
-    return max(float(np.percentile(finite, percentile)), 1e-12)
+    return max(float(np.percentile(finite, PERCENTILE)), 1e-12)
 
 
 def render_html(
     matrix: np.ndarray, days: pd.DataFrame, meta: dict, vmax: float, out_path: Path,
-    cell_width: int, cell_height: int,
 ) -> None:
+    cell_width, cell_height = CELL_WIDTH, CELL_HEIGHT
     n_days = len(days)
     slots_per_day = int(meta["slots_per_day"])
     step_minutes = int(meta["step_minutes"])
@@ -271,7 +240,10 @@ def render_html(
             title = (
                 f"{day.date} · ISO {day.iso_year}-W{day.iso_week:02d}-{day.iso_dow} · "
                 f"{slot_label(slot, step_minutes)} · "
-                + (f"{value:.3f} kWh" if np.isfinite(value) else "sin datos")
+                + (
+                    f"{value:.3f} kWh (normalized {normalized_value(value, vmax):.3f})"
+                    if np.isfinite(value) else "no data"
+                )
             )
             cls = ["cell"]
             if day.iso_dow == 1:
@@ -283,7 +255,7 @@ def render_html(
                 f'data-tip="{html.escape(title, quote=True)}"></div>'
             )
 
-    # Etiqueta del eje X: número de semana ISO, centrado en cada semana.
+    # X-axis label: ISO week number, centered on each week.
     labels = []
     for start in range(0, n_days, 7):
         span = min(7, n_days - start)
@@ -301,27 +273,27 @@ def render_html(
     gradient = ", ".join(
         f"{css_color(c)} {p * 100:.0f}%" for p, c in COLORMAP
     )
+    reference = f"p{PERCENTILE}={vmax:.3f} kWh"
     scale_note = (
-        f"escala 0–{vmax:g} kWh (rojo = tope)"
-        if meta.get("vmax_manual")
-        else f"escala 0–p{meta['percentile']:.0f}={vmax:.3f} kWh (valores > p{meta['percentile']:.0f} en rojo)"
+        f"color scale normalized 0–1 ({reference} → 1.0, "
+        "values ≥ cap in red; real kWh unchanged)"
     )
     caption = (
         f"{Path(meta['file']).name} · {meta['first_day']} → {meta['last_day']} · "
-        f"{meta['days']} {'día' if meta['days'] == 1 else 'días'} · {meta['total_kwh']:,.1f} kWh en total · "
-        f"eje Y = 96 timestamps reales/día (00:00, 00:15, ..., 23:45; cada {meta['step_minutes']} min), "
-        f"eje X = semana ISO (W01, W02, ...; orden cronológico"
-        + (f", año ISO {meta['iso_year']} completo" if meta["iso_year"] is not None else "")
+        f"{meta['days']} {'day' if meta['days'] == 1 else 'days'} · {meta['total_kwh']:,.1f} kWh total · "
+        f"Y axis = 96 real timestamps/day (00:00, 00:15, ..., 23:45; every {meta['step_minutes']} min), "
+        f"X axis = ISO week (W01, W02, ...; chronological order"
+        + (f", full ISO year {meta['iso_year']}" if meta["iso_year"] is not None else "")
         + f") · {scale_note}"
     )
-    if meta["n_ids"] > 1 and meta["meter_id"] is None:
-        caption += f" · {meta['n_ids']} ids agregados con {meta['agg']} (usa --id para uno solo)"
+    if meta["n_ids"] > 1:
+        caption += f" · {meta['n_ids']} ids aggregated with {meta['agg']}"
 
     document = f"""<!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Heatmap kWh — {html.escape(Path(meta['file']).name)}</title>
+<title>kWh heatmap — {html.escape(Path(meta['file']).name)}</title>
 <style>
   body {{ margin: 16px; background: #fff; color: #222; font: 13px system-ui, sans-serif; }}
   h1 {{ font-size: 18px; margin: 0 0 6px; }}
@@ -342,9 +314,9 @@ def render_html(
 </style>
 </head>
 <body>
-<h1>Heatmap de consumo (kWh por muestra de {meta['step_minutes']} min)</h1>
+<h1>Consumption heatmap (kWh per {meta['step_minutes']}-min sample)</h1>
 <p class="meta">{html.escape(caption)}</p>
-<div class="legend"><span>0</span><div class="bar"></div><span>{vmax:.3g} kWh</span><span style="margin-left:12px">gris = sin datos · &gt; tope = rojo</span></div>
+<div class="legend"><span>0</span><div class="bar"></div><span>1</span><span style="margin-left:12px">normalized consumption</span></div>
 <div class="scroll"><div class="grid">
 {''.join(hour_rows)}
 <div></div>{''.join(labels)}
@@ -420,15 +392,16 @@ class ScaledDraw:
 
 def render_png(
     matrix: np.ndarray, days: pd.DataFrame, meta: dict, vmax: float, out_path: Path,
-    cell_width: int, cell_height: int, title: str, scale: int,
+    title: str,
 ) -> None:
     """Dibuja una sola matriz sobre fondo blanco con colorbar vertical."""
     try:
         from PIL import Image
     except ImportError as exc:
-        raise RuntimeError("Pillow es necesario para mostrar el heatmap (pip install pillow)") from exc
+        raise RuntimeError("Pillow is required to show the heatmap (pip install pillow)") from exc
 
-    cell_width, cell_height = max(1, cell_width), max(1, cell_height)
+    cell_width, cell_height = max(1, PNG_WIDTH), max(1, PNG_HEIGHT)
+    scale = max(1, PNG_SCALE)
     n_days = len(days)
     slots_per_day = int(meta["slots_per_day"])
     step_minutes = int(meta["step_minutes"])
@@ -440,7 +413,6 @@ def render_png(
     width = cbar_x + cbar_w + cbar_labels_w + 20
     height = top + heat_h + 84
 
-    scale = max(1, scale)
     img = Image.new("RGB", (width * scale, height * scale), (255, 255, 255))
     draw = ScaledDraw(img, scale)
     font_title = load_font(15, scale)
@@ -472,7 +444,7 @@ def render_png(
             draw.line((left - 5, y, left, y), fill=(90, 90, 90))
     draw.rectangle((left, top, left + heat_w - 1, top + heat_h - 1), outline=(175, 175, 175))
 
-    # Eje X abajo: número de semana ISO centrado bajo cada bloque de 7 días.
+    # X axis at the bottom: ISO week number centered under each 7-day block.
     for start in range(0, n_days, 7):
         span = min(7, n_days - start)
         label = f"W{int(days.iloc[start]['iso_week']):02d}"
@@ -482,26 +454,28 @@ def render_png(
         draw.line((int(center), top + heat_h, int(center), top + heat_h + 5), fill=(90, 90, 90))
     draw.text(
         (left, top + heat_h + 30),
-        f"{days.iloc[0].date} → {days.iloc[-1].date} · semanas ISO",
+        f"{days.iloc[0].date} → {days.iloc[-1].date} · ISO weeks",
         fill=muted, font=font_tick,
     )
 
-    # Colorbar vertical: arriba el valor máximo (rojo), abajo el mínimo (amarillo).
+    # Vertical normalized colorbar 0-1: 1 at the top (red), 0 at the bottom (yellow).
     for y in range(heat_h):
-        value = vmax * (1 - y / max(heat_h - 1, 1))
-        draw.line((cbar_x, top + y, cbar_x + cbar_w, top + y), fill=color_of(value, vmax))
+        norm = 1 - y / max(heat_h - 1, 1)
+        draw.line((cbar_x, top + y, cbar_x + cbar_w, top + y), fill=color_of(norm * vmax, vmax))
     draw.rectangle((cbar_x, top, cbar_x + cbar_w, top + heat_h - 1), outline=(175, 175, 175))
     for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
         y = top + round((1 - frac) * (heat_h - 1))
         draw.line((cbar_x + cbar_w, y, cbar_x + cbar_w + 5, y), fill=ink)
-        draw.text((cbar_x + cbar_w + 8, y - 6), f"{vmax * frac:.3g}", fill=ink, font=font_tick)
+        draw.text((cbar_x + cbar_w + 8, y - 6), f"{frac:.2f}", fill=ink, font=font_tick)
+    draw.text((cbar_x, top + heat_h + 8), "normalized", fill=muted, font=font_tick)
+    draw.text((cbar_x, top + heat_h + 20), "consumption", fill=muted, font=font_tick)
 
     img = img.resize((width, height), Image.Resampling.LANCZOS)
     img.save(out_path, dpi=(150, 150))
 
 
 def show_image(path: Path) -> bool:
-    """Abre la imagen con el visor por defecto del sistema."""
+    """Open the image with the system's default viewer."""
     system = platform.system()
     if system == "Windows":
         command = ["cmd", "/c", "start", "", str(path)]
@@ -510,13 +484,13 @@ def show_image(path: Path) -> bool:
     else:
         command = ["xdg-open", str(path)]
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            print("Aviso: no se detecta sesión gráfica; el visor puede no abrirse.", file=sys.stderr)
+            print("Warning: no graphical session detected; the viewer may not open.", file=sys.stderr)
 
     try:
         subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
     except OSError:
-        try:  # último recurso: deja que Pillow pruebe su propio visor
+        try:  # last resort: let Pillow try its own viewer
             from PIL import Image
             Image.open(path).show()
             return True
@@ -548,12 +522,13 @@ def main() -> int:
     )
     png_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        scale_note = (
-            f"tope {vmax:g} kWh"
+        reference = (
+            f"cap {vmax:.3g} kWh"
             if args.vmax is not None
-            else f"p{args.percentile:.0f}={vmax:.3g} kWh (upper whisker)"
+            else f"p{args.percentile:.0f}={vmax:.3g} kWh"
         )
-        title = f"Consumo kWh por timestamp real cada {meta['step_minutes']} min — ISO {meta['iso_year']} · {scale_note}"
+        scale_note = f"normalized scale 0–1 ({reference} = 1)"
+        title = f"kWh consumption per real timestamp every {meta['step_minutes']} min — ISO {meta['iso_year']} · {scale_note}"
         render_png(
             matrix, days, meta, vmax, png_path,
             args.png_width, args.png_height, title, args.png_scale,
@@ -563,14 +538,14 @@ def main() -> int:
         return 1
 
     print(
-        f"Heatmap: {meta['days']} {'día' if meta['days'] == 1 else 'días'} "
+        f"Heatmap: {meta['days']} {'day' if meta['days'] == 1 else 'days'} "
         f"({meta['first_day']} → {meta['last_day']}), "
-        f"{meta['slots_per_day']} muestras/día, "
+        f"{meta['slots_per_day']} samples/day, "
         f"{meta['total_kwh']:,.1f} kWh, "
         + (
-            f"escala fija 0–{vmax:g} kWh (rojo = {vmax:g} kWh)"
+            f"normalized scale 0–1 (cap {vmax:.3g} kWh = 1; ≥ cap in red)"
             if args.vmax is not None
-            else f"escala p{args.percentile:.0f}=upper whisker 0–{vmax:.3g} kWh (>p{args.percentile:.0f} en rojo)"
+            else f"normalized scale 0–1 (p{args.percentile:.0f}={vmax:.3g} kWh = 1; ≥ p{args.percentile:.0f} in red)"
         )
     )
     missing_days = [
@@ -581,17 +556,17 @@ def main() -> int:
     if missing_days:
         preview = ", ".join(missing_days[:10])
         print(
-            f"Aviso: {len(missing_days)} {'día' if len(missing_days) == 1 else 'días'} "
-            "sin ninguna lectura (se pintan en gris): "
+            f"Warning: {len(missing_days)} {'day' if len(missing_days) == 1 else 'days'} "
+            "with no readings (shown in grey): "
             f"{preview}{' ...' if len(missing_days) > 10 else ''}"
         )
-    print(f"PNG: {png_path}" + (" (temporal)" if not args.save else ""))
+    print(f"PNG: {png_path}" + (" (temporary)" if not args.save else ""))
 
     if not args.no_show:
         if show_image(png_path):
-            print("Imagen enviada al visor del sistema.")
+            print("Image sent to the system viewer.")
         else:
-            print(f"No se pudo abrir el visor; abre manualmente {png_path}", file=sys.stderr)
+            print(f"Could not open the viewer; open {png_path} manually", file=sys.stderr)
 
     if args.html:
         html_path = Path(args.html).expanduser()

@@ -1,20 +1,13 @@
 """Agrupa los CSV de tarifas en un fichero por MPRN."""
 
 # Ejemplo:
-#   python3 order_by_user.py --input-dir tarifas --output-dir ordenados \
-#       --id-column MPRN_Anon --time-column 'Read Date and End Time' \
-#       --chunk-rows 500000 --max-open 128 --limit-files 3 --user-id 21 \
-#       --progress-every 1 --force
-#   # --input-dir tarifas    : carpeta con los CSV (por defecto: .)
-#   # --output-dir ordenados : carpeta de salida (por defecto: <input-dir>/ordered_files)
-#   # --id-column            : columna con el usuario (por defecto: MPRN_Anon)
-#   # --time-column          : columna de fecha a ordenar (por defecto: Read Date and End Time)
-#   # --chunk-rows 500000    : filas por bloque (por defecto: 500000)
-#   # --max-open 128         : ficheros de usuario abiertos a la vez (por defecto: 128)
+#   python3 order_by_user.py 'Elec-tariffs.ie/SM Data 2.0' -o ordenados \
+#       --limit-files 3 --user-id 21 --force
+#   # ruta (posición)        : CSV o carpeta a procesar (por defecto: ../Elec-tariffs.ie)
+#   # -o ordenados           : carpeta de salida (por defecto: <ruta>/ordered_files)
 #   # --limit-files 3        : solo los primeros 3 ficheros, para pruebas
 #   # --user-id 21           : regenerar solo este usuario
-#   # --progress-every 1     : progreso cada N ficheros (por defecto: 1)
-#   # --force                : rehacer ficheros existentes
+#   # -f, --force            : rehacer ficheros existentes
 
 import argparse
 import csv
@@ -30,9 +23,11 @@ import numpy as np
 import pandas as pd
 
 
-DEFAULT_INPUT_DIR = Path(".")
+DEFAULT_PATH = Path(__file__).resolve().parent.parent / "Elec-tariffs.ie"
 ID_COL = "MPRN_Anon"
 TIME_COL = "Read Date and End Time"
+CHUNK_ROWS = 500_000
+MAX_OPEN = 128
 DATE_FORMATS = ("%d-%m-%Y %H:%M", "%d-%m-%y %H:%M")
 EXCLUDED_DIRS = {"ordered_files", "locf_files", "summary", "__MACOSX", "__pycache__"}
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]+")
@@ -52,55 +47,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Agrupa los CSV de Elec-tariffs.ie en un CSV por MPRN"
     )
     parser.add_argument(
-        "--input-dir", default=str(DEFAULT_INPUT_DIR),
-        help="Carpeta con los CSV. Por defecto la carpeta actual (.)"
+        "path", nargs="?", type=Path, default=DEFAULT_PATH,
+        help="CSV o carpeta a procesar (por defecto: ../Elec-tariffs.ie)"
     )
     parser.add_argument(
-        "--output-dir", default=None,
-        help="Carpeta de salida. Por defecto <input-dir>/ordered_files"
-    )
-    parser.add_argument(
-        "--id-column", default=ID_COL,
-        help=f"Columna con el identificador de usuario. Por defecto '{ID_COL}'"
-    )
-    parser.add_argument(
-        "--time-column", default=TIME_COL,
-        help=f"Columna de fecha a ordenar. Por defecto '{TIME_COL}'"
-    )
-    parser.add_argument(
-        "--chunk-rows", type=int, default=500_000,
-        help="Filas por bloque. Por defecto 500000"
-    )
-    parser.add_argument(
-        "--max-open", type=int, default=128,
-        help="Máximo de ficheros de usuario abiertos a la vez. Por defecto 128"
+        "-o", "--output-dir", type=Path, default=None,
+        help="Carpeta de salida. Por defecto <ruta>/ordered_files"
     )
     parser.add_argument(
         "--limit-files", type=int, default=None,
         help="Procesar solo los primeros N ficheros. Para pruebas"
     )
     parser.add_argument(
-        "--force", action="store_true",
-        help="Rehacer ficheros de usuario existentes"
-    )
-    parser.add_argument(
         "--user-id", default=None,
         help="Regenerar solo el fichero de este usuario (por ejemplo 21)"
     )
     parser.add_argument(
-        "--progress-every", type=int, default=1,
-        help="Mostrar el progreso cada N ficheros. Por defecto 1"
+        "-f", "--force", action="store_true",
+        help="Rehacer ficheros de usuario existentes"
     )
     return parser.parse_args(argv)
 
 
 def find_csv_files(
-    input_dir: Path, output_dir: Path, limit: int | None = None,
+    target: Path, output_dir: Path, limit: int | None = None,
 ) -> list[Path]:
     """Devuelve los CSV reales, ordenados por nombre, sin los de macOS/salida."""
     output_dir = output_dir.resolve()
+    candidates = [target] if target.is_file() else list(target.rglob("*.csv"))
     files = []
-    for path in input_dir.rglob("*.csv"):
+    for path in candidates:
+        if path.suffix.lower() != ".csv":
+            continue
         if path.name.startswith(("._", ".")):
             continue
         if any(part in EXCLUDED_DIRS for part in path.parts):
@@ -118,11 +96,9 @@ def read_header(path: Path) -> list[str]:
         return next(csv.reader(fp), []) or []
 
 
-def consecutive_user_groups(
-    chunk: pd.DataFrame, id_col: str,
-) -> Iterator[tuple[str, np.ndarray]]:
+def consecutive_user_groups(chunk: pd.DataFrame) -> Iterator[tuple[str, np.ndarray]]:
     """Devuelve los bloques de filas de cada usuario."""
-    ids = chunk[id_col].to_numpy(dtype=object)
+    ids = chunk[ID_COL].to_numpy(dtype=object)
 
     # Los ids suelen estar juntos (un fichero por MPRN): solo cortamos al cambiar.
     boundaries = np.flatnonzero(ids[1:] != ids[:-1]) + 1
@@ -134,13 +110,13 @@ def consecutive_user_groups(
         yield str(ids[start]), rows[start:end]
 
 
-def sort_by_timestamp(df: pd.DataFrame, time_col: str) -> tuple[pd.DataFrame, int]:
+def sort_by_timestamp(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     """Ordena por timestamp completo (día + hora + minuto), más antiguo primero.
 
     Acepta 'dd-mm-YYYY HH:MM', 'dd-mm-YY HH:MM' y separadores '-' o '/'.
     Los timestamps no válidos se colocan al final y se devuelven en el conteo.
     """
-    timestamps = df[time_col].astype("string").str.strip()
+    timestamps = df[TIME_COL].astype("string").str.strip()
     timestamps = timestamps.str.replace("/", "-", regex=False)
     parsed = pd.to_datetime(timestamps, format=DATE_FORMATS[0], errors="coerce")
     parsed = parsed.fillna(
@@ -155,7 +131,7 @@ def sort_by_timestamp(df: pd.DataFrame, time_col: str) -> tuple[pd.DataFrame, in
     )
     sorted_timestamps = df["_sort_timestamp"].dropna()
     if not sorted_timestamps.is_monotonic_increasing:
-        raise RuntimeError(f"No se pudo ordenar la columna '{time_col}' por timestamp")
+        raise RuntimeError(f"No se pudo ordenar la columna '{TIME_COL}' por timestamp")
     return df.drop(columns="_sort_timestamp"), invalid_dates
 
 
@@ -163,7 +139,7 @@ class UserWriters:
     """Temporales de usuario con un número limitado de descriptores abiertos."""
 
     def __init__(
-        self, output_dir: Path, pid: int, skip_users: set[str], max_open: int = 128,
+        self, output_dir: Path, pid: int, skip_users: set[str],
     ):
         self.output_dir = output_dir
         self.pid = pid
@@ -174,7 +150,7 @@ class UserWriters:
         self.written_users: set[str] = set()
         self.skipped_users: set[str] = set()
         self.invalid_users: set[str] = set()
-        self.max_open = max(1, max_open)
+        self.max_open = MAX_OPEN
 
     def _temp_path(self, user_id: str) -> Path:
         return self.output_dir / f".{user_id}.{self.pid}.tmp"
@@ -234,7 +210,7 @@ class UserWriters:
         self.handles.clear()
         self.csv_writers.clear()
 
-    def commit(self, time_col: str) -> int:
+    def commit(self) -> int:
         """Ordena cada temporal por timestamp y lo renombra al fichero final."""
         self.close_handles()
         total_bad_dates = 0
@@ -243,7 +219,7 @@ class UserWriters:
             sorted_tmp = self._sorted_path(user_id)
             try:
                 df = pd.read_csv(raw, dtype=str, keep_default_na=False)
-                df, bad_dates = sort_by_timestamp(df, time_col)
+                df, bad_dates = sort_by_timestamp(df)
                 total_bad_dates += bad_dates
                 df.to_csv(sorted_tmp, index=False, lineterminator="\n")
                 sorted_tmp.replace(self.output_dir / f"{user_id}.csv")
@@ -266,8 +242,6 @@ def process_file(
     path: Path,
     writers: UserWriters,
     header: list[str],
-    chunk_rows: int,
-    id_col: str,
     only_user: str | None,
 ) -> int:
     """Lee un CSV por bloques y devuelve las filas leídas."""
@@ -279,33 +253,31 @@ def process_file(
         usecols=header,
         dtype=str,
         keep_default_na=False,
-        chunksize=chunk_rows,
+        chunksize=CHUNK_ROWS,
         memory_map=True,
     ):
         rows_read += len(chunk)
         if only_user is not None:
-            chunk = chunk[chunk[id_col] == only_user]
+            chunk = chunk[chunk[ID_COL] == only_user]
             if chunk.empty:
                 continue
-        for user_id, rows in consecutive_user_groups(chunk, id_col):
+        for user_id, rows in consecutive_user_groups(chunk):
             writers.write_group(user_id, rows)
     return rows_read
 
 
-def find_user_files(
-    files: list[Path], id_col: str, user_id: str, chunk_rows: int,
-) -> list[Path]:
+def find_user_files(files: list[Path], user_id: str) -> list[Path]:
     """Busca los ficheros en los que aparece un usuario leyendo solo su columna."""
     found = []
     for path in files:
         for chunk in pd.read_csv(
             path,
-            usecols=[id_col],
+            usecols=[ID_COL],
             dtype=str,
             keep_default_na=False,
-            chunksize=chunk_rows,
+            chunksize=CHUNK_ROWS,
         ):
-            if (chunk[id_col] == user_id).any():
+            if (chunk[ID_COL] == user_id).any():
                 found.append(path)
                 break
     return found
@@ -351,72 +323,60 @@ def progress_line(
 
 
 def run(args: argparse.Namespace) -> int:
-    input_dir = Path(args.input_dir).expanduser()
-    output_dir = (
-        Path(args.output_dir).expanduser()
-        if args.output_dir else input_dir / "ordered_files"
-    )
-    if not input_dir.is_dir():
-        print(f"Error: la carpeta de entrada '{input_dir}' no existe.")
-        return 1
-    if args.chunk_rows < 1:
-        print("Error: --chunk-rows debe ser mayor que 0.")
-        return 1
-    if args.max_open < 1:
-        print("Error: --max-open debe ser mayor que 0.")
+    target = Path(args.path).expanduser()
+    if not target.exists():
+        print(f"Error: la ruta de entrada '{target}' no existe.")
         return 1
     if args.limit_files is not None and args.limit_files < 1:
         print("Error: --limit-files debe ser mayor que 0.")
-        return 1
-    if args.progress_every < 1:
-        print("Error: --progress-every debe ser mayor que 0.")
         return 1
     if args.user_id is not None and not SAFE_ID.fullmatch(args.user_id):
         print(f"Error: el id '{args.user_id}' no es válido.")
         return 1
 
-    files = find_csv_files(input_dir, output_dir, args.limit_files)
+    output_dir = (
+        Path(args.output_dir).expanduser()
+        if args.output_dir
+        else (target if target.is_dir() else target.parent) / "ordered_files"
+    )
+    files = find_csv_files(target, output_dir, args.limit_files)
     if not files:
-        print(f"No se encontraron ficheros .csv en '{input_dir}'.")
+        print(f"No se encontraron ficheros .csv en '{target}'.")
         return 1
 
     header = read_header(files[0])
-    for column in (args.id_column, args.time_column):
+    for column in (ID_COL, TIME_COL):
         if column not in header:
             print(f"Error: la columna '{column}' no está en '{files[0]}'.")
             return 1
 
     if args.user_id:
-        files = find_user_files(files, args.id_column, args.user_id, args.chunk_rows)
+        files = find_user_files(files, args.user_id)
         if not files:
             print(f"Error: el usuario {args.user_id} no aparece en los CSV de entrada.")
             return 1
         print(f"Regenerando solo el usuario {args.user_id}.", flush=True)
 
     print(
-        f"Ficheros CSV a procesar: {len(files):,} desde '{input_dir}'.",
+        f"Ficheros CSV a procesar: {len(files):,} desde '{target}'.",
         flush=True,
     )
     pid, skip_users = prepare_output(output_dir, args.force, args.user_id)
-    writers = UserWriters(output_dir, pid, skip_users, max_open=args.max_open)
+    writers = UserWriters(output_dir, pid, skip_users)
     total_rows = 0
     started = time.monotonic()
 
     try:
         for index, path in enumerate(files, 1):
-            total_rows += process_file(
-                path, writers, header, args.chunk_rows,
-                args.id_column, args.user_id,
+            total_rows += process_file(path, writers, header, args.user_id)
+            print(
+                progress_line(
+                    index, len(files), path, total_rows, writers,
+                    time.monotonic() - started,
+                ),
+                flush=True,
             )
-            if index % args.progress_every == 0 or index == len(files):
-                print(
-                    progress_line(
-                        index, len(files), path, total_rows, writers,
-                        time.monotonic() - started,
-                    ),
-                    flush=True,
-                )
-        total_bad_dates = writers.commit(args.time_column)
+        total_bad_dates = writers.commit()
     except BaseException:
         writers.abort()
         raise
