@@ -81,6 +81,8 @@ def find_csv_files(
             continue
         if path.name.startswith(("._", ".")):
             continue
+        if path.name.endswith((".tmp", ".bak", ".iso_years.csv")):
+            continue
         if any(part in EXCLUDED_DIRS for part in path.parts):
             continue
         if output_dir in path.resolve().parents:

@@ -114,7 +114,7 @@ def find_csv_files(target: Path) -> list[Path]:
         (
             path for path in target.rglob("*.csv")
             if not path.name.startswith((".", "._"))
-            and not path.name.endswith((".tmp", ".bak"))
+            and not path.name.endswith((".tmp", ".bak", ".iso_years.csv"))
             and "__MACOSX" not in path.parts
         ),
         key=natural_sort_key,
