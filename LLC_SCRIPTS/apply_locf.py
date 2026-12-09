@@ -15,7 +15,6 @@
 # ya tenían imp=1 se cuentan aparte como 'ya imputadas'.
 
 import argparse
-import csv
 import re
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -65,11 +64,18 @@ def natural_sort_key(path: Path) -> list[int | str]:
 
 
 def parse_timestamps(series: pd.Series) -> pd.Series:
-    """Convierte 'timestamp' a datetime."""
+    """Convierte 'timestamp' a datetime probando formatos solo donde hace falta."""
     text = series.astype("string").str.strip()
     parsed = pd.to_datetime(text, format=DATE_FORMATS[0], errors="coerce")
-    parsed = parsed.fillna(pd.to_datetime(text, format=DATE_FORMATS[1], errors="coerce"))
-    return parsed.fillna(pd.to_datetime(text, errors="coerce"))
+    missing = parsed.isna() & text.notna()
+    if missing.any():
+        parsed.loc[missing] = pd.to_datetime(
+            text[missing], format=DATE_FORMATS[1], errors="coerce"
+        )
+        missing = parsed.isna() & text.notna()
+        if missing.any():
+            parsed.loc[missing] = pd.to_datetime(text[missing], errors="coerce")
+    return parsed
 
 
 def value_columns(df: pd.DataFrame) -> list[str]:
@@ -253,21 +259,8 @@ def apply_locf(
 
 
 def write_csv(df: pd.DataFrame, path: Path) -> None:
-    """Escribe el CSV con join directo y csv.writer solo si hace falta."""
-    header = list(df.columns)
-    separators = len(header) - 1
-    with open(path, "w", newline="", encoding="utf-8") as fp:
-        fp.write(",".join(header) + "\n")
-        for row in df.itertuples(index=False, name=None):
-            values = ["" if value is None else str(value) for value in row]
-            needs_quote = any(
-                "," in value or '"' in value or "\n" in value or "\r" in value
-                for value in values
-            )
-            if needs_quote:
-                csv.writer(fp, lineterminator="\n").writerow(values)
-            else:
-                fp.write(",".join(values) + "\n")
+    """Escribe el CSV con pandas (mucho más rápido que recorrer filas)."""
+    df.to_csv(path, index=False, lineterminator="\n")
 
 
 def process_file(

@@ -6,17 +6,15 @@
 #   # -w 8               : procesos en paralelo (por defecto: 8)
 #   # --limit-files 2    : solo los primeros 2 archivos, para pruebas
 #   # --min-days-pct     : % mínimo de días presentes (>= umbral) para completar años ISO (defecto: 75)
-#   # --report RUTA      : CSV resumen de años ISO completos por archivo
-#   # --no-report        : no generar el CSV resumen
-#   # Siempre sobrescribe el archivo de entrada.
+#   # Siempre sobrescribe cada archivo de entrada, uno a uno, sin fusionarlos.
 #
 # Repara los timestamps no válidos por interpolación con sus vecinos y añade
 # las filas que falten con paso de 30 minutos en cualquier año ISO presente
 # en el archivo que tenga al menos un 75% de los días (o en todos los años
-# presentes si --min-days-pct 0). Las filas nuevas quedan con imp=1 y los
-# valores vacíos, para que apply_locf.py los complete después. También
-# actualiza weekday, iso_week, iso_year, hora y minutos si existen, y genera
-# un CSV resumen con los años ISO completos de cada archivo.
+# presentes si --min-days-pct 0). Las filas nuevas quedan con los valores
+# vacíos y con imp=1. Crea la columna imp si no existe (0 en filas reales,
+# 1 en reparadas/añadidas) y actualiza weekday, iso_week, iso_year, hora y
+# minutos cuando existen. apply_locf.py completa los valores después.
 
 import argparse
 import sys
@@ -45,21 +43,6 @@ DEFAULT_PATH = Path(__file__).resolve().parent.parent / "LLC" / "ordered_files"
 STEP = pd.Timedelta(minutes=STEP_MINUTES)
 ISO_YEAR = None  # sin año forzado; se completan los que cumplan el umbral
 MIN_PRESENT_DAYS_PCT = 75.0
-REPORT_SUFFIX = ".iso_years.csv"
-REPORT_COLUMNS = [
-    "file",
-    "iso_year",
-    "complete",
-    "expected_days",
-    "present_days",
-    "present_days_pct",
-    "missing_days",
-    "missing_days_pct",
-    "expected_rows",
-    "present_rows",
-    "added_rows",
-    "imputed_rows",
-]
 
 
 def iso_year_bounds(year: int) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -86,12 +69,6 @@ def year_grid(
     return moments, keys, set(keys), days
 
 
-def default_report_path(target: Path) -> Path:
-    """Ruta por defecto del CSV resumen de años ISO."""
-    name = target.stem if target.is_file() else target.name
-    return target.parent / f"{name}{REPORT_SUFFIX}"
-
-
 def update_temporal_columns(
     df: pd.DataFrame, positions: list[int] | np.ndarray, moments: pd.DatetimeIndex,
 ) -> None:
@@ -113,77 +90,118 @@ def update_temporal_columns(
             ]
 
 
-def fix_timestamps(df: pd.DataFrame) -> tuple[pd.DataFrame, int, int]:
-    """Repara timestamps inválidos y devuelve (df, reparados, sin reparar)."""
+def fix_timestamps(
+    df: pd.DataFrame,
+    parsed: pd.Series | None = None,
+    groups: list[np.ndarray] | None = None,
+) -> tuple[pd.DataFrame, int, int, pd.Series]:
+    """Repara timestamps inválidos y devuelve (df, reparados, sin reparar, parsed)."""
     if TIME_COL not in df.columns:
         raise ValueError(f"Falta la columna '{TIME_COL}'")
 
-    parsed = parse_timestamps(df[TIME_COL])
+    if parsed is None:
+        parsed = parse_timestamps(df[TIME_COL])
     invalid = parsed.isna().to_numpy()
     times = parsed.to_numpy(dtype="datetime64[ns]")
     values = df[TIME_COL].to_numpy(dtype=object).copy()
     fixed = np.zeros(len(df), dtype=bool)
     unresolved = 0
-    fixed_positions: list[int] = []
-    fixed_moments: list[pd.Timestamp] = []
+    fixed_parts: list[np.ndarray] = []
+    moment_parts: list[np.ndarray] = []
+    step_ns = STEP.value
 
-    for positions in group_positions(df):
+    if groups is None:
+        groups = group_positions(df)
+
+    for positions in groups:
         missing = positions[invalid[positions]]
         if missing.size == 0:
             continue
         valid = positions[~invalid[positions]]
         if valid.size == 0:
-            unresolved += missing.size
+            unresolved += int(missing.size)
             continue
 
-        for row in missing:
-            before = valid[valid < row]
-            after = valid[valid > row]
-            if before.size and after.size:
-                start = pd.Timestamp(times[before[-1]])
-                end = pd.Timestamp(times[after[0]])
-                if end > start:
-                    fraction = (row - before[-1]) / (after[0] - before[-1])
-                    new_time = start + (end - start) * fraction
-                else:
-                    new_time = start + STEP * (row - before[-1])
-            elif before.size:
-                new_time = pd.Timestamp(times[before[-1]]) + STEP * (row - before[-1])
-            else:
-                new_time = pd.Timestamp(times[after[0]]) - STEP * (after[0] - row)
+        # Búsqueda vectorizada del válido anterior y posterior de cada hueco.
+        index = np.searchsorted(valid, missing, side="left")
+        has_before = index > 0
+        has_after = index < valid.size
+        before_pos = valid[np.maximum(index - 1, 0)]
+        after_pos = valid[np.minimum(index, valid.size - 1)]
 
-            values[row] = new_time.strftime(TS_FORMAT)
-            fixed[row] = True
-            fixed_positions.append(int(row))
-            fixed_moments.append(new_time)
+        start_ns = times[before_pos].astype("datetime64[ns]").astype(np.int64)
+        end_ns = times[after_pos].astype("datetime64[ns]").astype(np.int64)
+        span_ns = end_ns - start_ns
+        row_span = (missing - before_pos).astype(np.float64)
+        full_span = (after_pos - before_pos).astype(np.float64)
+
+        new_ns = np.empty(missing.size, dtype=np.int64)
+        both = has_before & has_after
+        interpolate = both & (span_ns > 0)
+        new_ns[interpolate] = start_ns[interpolate] + (
+            span_ns[interpolate] * (row_span[interpolate] / full_span[interpolate])
+        ).astype(np.int64)
+
+        fallback = both & ~interpolate
+        new_ns[fallback] = start_ns[fallback] + step_ns * (
+            missing[fallback] - before_pos[fallback]
+        ).astype(np.int64)
+
+        only_before = has_before & ~has_after
+        new_ns[only_before] = start_ns[only_before] + step_ns * (
+            missing[only_before] - before_pos[only_before]
+        ).astype(np.int64)
+
+        only_after = ~has_before & has_after
+        new_ns[only_after] = end_ns[only_after] - step_ns * (
+            after_pos[only_after] - missing[only_after]
+        ).astype(np.int64)
+
+        moments = pd.DatetimeIndex(new_ns.astype("datetime64[ns]"))
+        values[missing] = moments.strftime(TS_FORMAT).to_numpy(dtype=object)
+        fixed[missing] = True
+        fixed_parts.append(missing)
+        moment_parts.append(new_ns)
 
     # Normaliza también los timestamps válidos al formato estándar.
     normalized = parsed.dt.strftime(TS_FORMAT)
     values[~invalid] = normalized[~invalid].to_numpy(dtype=object)
     df[TIME_COL] = values
-    update_temporal_columns(df, fixed_positions, pd.DatetimeIndex(fixed_moments))
 
-    imp = (
-        pd.to_numeric(df[FLAG_COL], errors="coerce")
-        .fillna(0)
-        .to_numpy(dtype="int8")
-        if FLAG_COL in df.columns
-        else np.zeros(len(df), dtype="int8")
-    )
+    if fixed_parts:
+        fixed_positions = np.concatenate(fixed_parts)
+        fixed_ns = np.concatenate(moment_parts)
+        update_temporal_columns(df, fixed_positions, pd.DatetimeIndex(fixed_ns))
+        parsed.iloc[fixed_positions] = pd.DatetimeIndex(fixed_ns)
+
+    # Siempre existe la columna imp: 0 en filas reales, 1 en reparadas.
+    if FLAG_COL in df.columns:
+        imp = (
+            pd.to_numeric(df[FLAG_COL], errors="coerce")
+            .fillna(0)
+            .to_numpy(dtype="int8")
+        )
+    else:
+        imp = np.zeros(len(df), dtype="int8")
     imp[fixed] = 1
     df[FLAG_COL] = imp
-    return df, int(fixed.sum()), int(unresolved)
+    return df, int(fixed.sum()), int(unresolved), parsed
 
 
 def complete_timestamps(
     df: pd.DataFrame,
     min_present_days_pct: float = MIN_PRESENT_DAYS_PCT,
+    parsed: pd.Series | None = None,
+    groups: list[np.ndarray] | None = None,
 ) -> tuple[pd.DataFrame, int, list[dict]]:
     """Añade las filas que falten en años ISO con >= umbral % de días presentes."""
     if df.empty or TIME_COL not in df.columns:
         return df, 0, []
 
-    parsed = parse_timestamps(df[TIME_COL])
+    if parsed is None:
+        parsed = parse_timestamps(df[TIME_COL])
+    if groups is None:
+        groups = group_positions(df)
     cols = value_columns(df)
     columns = list(df.columns)
 
@@ -218,7 +236,7 @@ def complete_timestamps(
 
     added_rows: list[dict] = []
 
-    for positions in group_positions(df):
+    for positions in groups:
         group_parsed = parsed.iloc[positions].dropna()
         group_iso = group_parsed.dt.isocalendar() if len(group_parsed) else None
         group_years = (
@@ -332,8 +350,11 @@ def process_file(
     temp_path = csv_path.with_suffix(csv_path.suffix + ".tmp")
     try:
         df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-        fixed_df, fixed, unresolved = fix_timestamps(df)
-        fixed_df, added, coverage = complete_timestamps(fixed_df, min_present_days_pct)
+        groups = group_positions(df)
+        fixed_df, fixed, unresolved, parsed = fix_timestamps(df, groups=groups)
+        fixed_df, added, coverage = complete_timestamps(
+            fixed_df, min_present_days_pct, parsed=parsed, groups=groups
+        )
 
         sort_columns = ["_sort_ts"]
         if ID_COL in fixed_df.columns:
@@ -411,20 +432,6 @@ def main() -> int:
             f"(por defecto: {MIN_PRESENT_DAYS_PCT:g})"
         ),
     )
-    parser.add_argument(
-        "--report",
-        type=Path,
-        default=None,
-        help=(
-            "CSV donde guardar el resumen de años ISO completos por archivo "
-            f"(por defecto: <nombre>{REPORT_SUFFIX} junto a la entrada)"
-        ),
-    )
-    parser.add_argument(
-        "--no-report",
-        action="store_true",
-        help="No generar el CSV resumen de años ISO",
-    )
     args = parser.parse_args()
 
     if args.workers < 1:
@@ -435,9 +442,6 @@ def main() -> int:
         return 1
     if not (0 <= args.min_days_pct <= 100):
         print("Error: --min-days-pct debe estar entre 0 y 100.")
-        return 1
-    if args.report is not None and args.no_report:
-        print("Error: --report y --no-report son incompatibles.")
         return 1
 
     target = args.path.expanduser()
@@ -465,7 +469,6 @@ def main() -> int:
         results = executor.map(process_job, jobs, chunksize=1)
 
     ok = errors = fixed = added = unresolved = 0
-    report_rows: list[dict] = []
     complete_counts: dict[int, int] = {}
     try:
         for index, (
@@ -483,13 +486,7 @@ def main() -> int:
                 fixed += file_fixed
                 added += file_added
                 unresolved += file_unresolved
-                rel_name = (
-                    str((target / name).relative_to(target.parent))
-                    if target.is_dir()
-                    else name
-                )
                 for row in coverage:
-                    report_rows.append({"file": rel_name, **row})
                     if row["complete"]:
                         year = int(row["iso_year"])
                         complete_counts[year] = complete_counts.get(year, 0) + 1
@@ -515,24 +512,6 @@ def main() -> int:
         flush=True,
     )
     print(f"Años ISO completos: {years_summary}.", flush=True)
-
-    if not args.no_report and report_rows:
-        report_path = (
-            args.report.expanduser()
-            if args.report is not None
-            else default_report_path(target)
-        )
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_df = pd.DataFrame(report_rows, columns=REPORT_COLUMNS)
-        temp_report = report_path.with_suffix(report_path.suffix + ".tmp")
-        try:
-            write_csv(report_df, temp_report)
-            temp_report.replace(report_path)
-            print(f"Informe de años ISO: {report_path}")
-        except Exception as exc:
-            temp_report.unlink(missing_ok=True)
-            print(f"Error al escribir el informe '{report_path}': {exc}", file=sys.stderr)
-            return 1
 
     return 1 if errors else 0
 
