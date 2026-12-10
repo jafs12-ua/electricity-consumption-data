@@ -6,8 +6,6 @@
 #   # -w 8               : procesos en paralelo (por defecto: 8)
 #   # --limit-files 2    : solo los primeros 2 archivos, para pruebas
 #   # --min-days-pct     : % mínimo de días presentes (>= umbral) para completar años ISO (defecto: 75)
-#   # --report RUTA      : CSV resumen de años ISO completos por archivo
-#   # --no-report        : no generar el CSV resumen
 #   # Siempre sobrescribe el archivo de entrada.
 #
 # Repara los timestamps no válidos por interpolación con sus vecinos y añade
@@ -18,8 +16,7 @@
 # (LOCF) los complete.
 # Los indicadores (bomba de calor, vehículo eléctrico, PV) y la categoría de
 # contrato se copian del primer registro del mismo id. También actualiza date,
-# weekday, iso_week, iso_year, hora y minutos cuando existen, y genera un CSV
-# resumen con los años ISO completos de cada archivo.
+# weekday, iso_week, iso_year, hora y minutos cuando existen.
 #
 # Fluvius usa la hora local de Bélgica (Europe/Brussels) sin zona horaria. La
 # malla de 15 minutos se construye con la hora local "de reloj": se añaden
@@ -51,21 +48,6 @@ STEP_MINUTES = 15
 TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 ISO_YEAR = 2024
 MIN_PRESENT_DAYS_PCT = 75.0
-REPORT_SUFFIX = ".iso_years.csv"
-REPORT_COLUMNS = [
-    "file",
-    "iso_year",
-    "complete",
-    "expected_days",
-    "present_days",
-    "present_days_pct",
-    "missing_days",
-    "missing_days_pct",
-    "expected_rows",
-    "present_rows",
-    "added_rows",
-    "imputed_rows",
-]
 
 STEP = pd.Timedelta(minutes=STEP_MINUTES)
 
@@ -468,12 +450,6 @@ def _worker(
     return process_file(csv_path, min_present_days_pct)
 
 
-def default_report_path(target: Path) -> Path:
-    """Ruta por defecto del CSV resumen de años ISO."""
-    name = target.stem if target.is_file() else target.name
-    return target.parent / f"{name}{REPORT_SUFFIX}"
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -503,17 +479,6 @@ def main() -> int:
             f"otros años ISO además de {ISO_YEAR} (por defecto: {MIN_PRESENT_DAYS_PCT:g})"
         ),
     )
-    parser.add_argument(
-        "--report", type=Path, default=None,
-        help=(
-            "CSV donde guardar el resumen de años ISO completos por archivo "
-            f"(por defecto: <nombre>{REPORT_SUFFIX} junto a la entrada)"
-        ),
-    )
-    parser.add_argument(
-        "--no-report", action="store_true",
-        help="No generar el CSV resumen de años ISO",
-    )
     args = parser.parse_args()
 
     if args.workers < 1:
@@ -524,9 +489,6 @@ def main() -> int:
         return 1
     if not (0.0 <= args.min_days_pct <= 100.0):
         print("Error: --min-days-pct debe estar entre 0 y 100.")
-        return 1
-    if args.report is not None and args.no_report:
-        print("Error: --report y --no-report son incompatibles.")
         return 1
 
     target = args.path.expanduser()
@@ -541,14 +503,13 @@ def main() -> int:
         print(f"No se encontraron archivos .csv en '{target}'.")
         return 0
 
-    input_root = target.parent if target.is_file() else target
     print(
         f"Archivos a procesar: {len(files):,}. Destino: en sitio. "
         f"Año fijo: {ISO_YEAR}; otros años si tienen >= {args.min_days_pct:g}% de días.",
         flush=True,
     )
     done = errors = total_fixed = total_unresolved = total_added = 0
-    report_rows: list[dict] = []
+    complete_counts: dict[int, int] = {}
 
     def record(
         index: int,
@@ -564,9 +525,10 @@ def main() -> int:
         total_unresolved += unresolved
         total_added += added
         if ok:
-            rel_name = str(path.relative_to(input_root))
             for row in coverage:
-                report_rows.append({"file": rel_name, **row})
+                if row["complete"]:
+                    year = int(row["iso_year"])
+                    complete_counts[year] = complete_counts.get(year, 0) + 1
 
     if args.workers > 1 and len(files) > 1:
         tasks = [(path, args.min_days_pct) for path in files]
@@ -584,35 +546,12 @@ def main() -> int:
         f"Sin vecinos: {total_unresolved:,}."
     )
 
-    complete_counts: dict[int, int] = {}
-    for row in report_rows:
-        if row["complete"]:
-            year = int(row["iso_year"])
-            complete_counts[year] = complete_counts.get(year, 0) + 1
     if complete_counts:
         summary = ", ".join(
             f"{year} ({count:,} {'archivo' if count == 1 else 'archivos'})"
             for year, count in sorted(complete_counts.items())
         )
         print(f"Años ISO completos: {summary}.")
-
-    if not args.no_report and report_rows:
-        report_path = (
-            args.report.expanduser()
-            if args.report is not None
-            else default_report_path(target)
-        )
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_df = pd.DataFrame(report_rows, columns=REPORT_COLUMNS)
-        temp_report = report_path.with_suffix(report_path.suffix + ".tmp")
-        try:
-            write_csv(report_df, temp_report)
-            temp_report.replace(report_path)
-            print(f"Informe de años ISO: {report_path}")
-        except Exception as exc:
-            temp_report.unlink(missing_ok=True)
-            print(f"Error al escribir el informe '{report_path}': {exc}", file=sys.stderr)
-            return 1
 
     return 0 if errors == 0 else 1
 
