@@ -28,8 +28,8 @@
 #                            malla de 30 minutos (en sitio),
 #     4. apply_locf.py     : rellena value_kwh con LOCF y marca imp
 #                            (locf_files/),
-#     5. heatmap_kwh.py    : mapa de calor opcional de locf_files con slots de
-#                            30 minutos.
+#     5. heatmap_kwh.py    : mapa de calor de locf_files con slots de 30
+#                            minutos (se puede omitir con --no-heatmap).
 #
 # El orden_by_user va primero a propósito: así el resto de pasos trabajan sobre
 # un fichero por id en ordered_files en vez de recorrer el CSV completo.
@@ -49,7 +49,8 @@
 #   --limit-files N    : procesar solo los primeros N ficheros (para pruebas)
 #   --force            : rehacer salidas existentes (order, iso, locf)
 #   --skip-order       : no ejecutar order_by_user
-#   --heatmap [RUTA]   : generar un mapa de calor al final (opcional)
+#   --heatmap [RUTA]   : ruta del mapa de calor (por defecto: locf_files)
+#   --no-heatmap       : no generar el mapa de calor al final
 #   --heatmap-html RUTA: guardar además el HTML interactivo del mapa de calor
 #   --heatmap-id ID    : limitar el mapa de calor a un id de contador
 #   --heatmap-year AÑO : año ISO a mostrar (por defecto: el de más datos)
@@ -161,12 +162,19 @@ def parse_args():
         "--heatmap",
         nargs="?",
         const="",
-        default=None,
+        default="",
         metavar="RUTA",
         help=(
-            "Generar un mapa de calor al final. Sin RUTA usa locf_files; "
-            "se guarda en <raíz>/heatmap.png"
+            "Generar un mapa de calor al final (por defecto). Sin RUTA usa "
+            "locf_files; se guarda en <raíz>/heatmap.png"
         ),
+    )
+    p.add_argument(
+        "--no-heatmap",
+        dest="heatmap",
+        action="store_const",
+        const=None,
+        help="No generar el mapa de calor al final",
     )
     p.add_argument(
         "--heatmap-html",

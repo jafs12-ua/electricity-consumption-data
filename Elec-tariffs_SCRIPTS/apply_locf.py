@@ -1,4 +1,4 @@
-"""Rellena los huecos de valor con la media de los vecinos reales y marca imp."""
+"""Rellena los huecos de valor con la media de sus vecinos del mismo weekday/hora."""
 
 # Ejemplo:
 #   python3 apply_locf.py ../Elec-tariffs.ie/ordered_files \
@@ -57,6 +57,57 @@ def to_float(value: object) -> float:
 def format_imputed(value: float) -> str:
     """Escribe la media sin ceros sobrantes ni artefactos de coma flotante."""
     return format(value, ".12g")
+
+
+def same_slot_estimate(
+    numbers: np.ndarray,
+    real: np.ndarray,
+    missing: np.ndarray,
+    times_sorted: np.ndarray,
+) -> np.ndarray:
+    """Rellena cada hueco con la media de los vecinos del mismo weekday y hora.
+
+    Para cada celda vacía busca, dentro de la serie ordenada por tiempo:
+      - el valor real anterior más cercano con mismo weekday + hora + minuto
+      - el valor real posterior más cercano con mismo weekday + hora + minuto
+    Si existen ambos, devuelve la media. Si solo existe uno, usa ese.
+    Si no existe ninguno, devuelve NaN (queda sin imputar).
+    """
+    estimate = np.full(missing.size, np.nan, dtype=float)
+    if missing.size == 0 or real.size == 0:
+        return estimate
+
+    moments = pd.DatetimeIndex(times_sorted.astype("datetime64[ns]"))
+    weekday = moments.isocalendar().day.to_numpy(dtype=np.int64)
+    hour = moments.hour.to_numpy(dtype=np.int64)
+    minute = moments.minute.to_numpy(dtype=np.int64)
+
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    for position in real:
+        key = (int(weekday[position]), int(hour[position]), int(minute[position]))
+        buckets.setdefault(key, []).append(int(position))
+    table = {key: np.asarray(values, dtype=np.int64) for key, values in buckets.items()}
+
+    for index, position in enumerate(missing):
+        pos = int(position)
+        key = (int(weekday[pos]), int(hour[pos]), int(minute[pos]))
+        candidates = table.get(key)
+        if candidates is None:
+            continue
+        right_idx = int(np.searchsorted(candidates, pos, side="right"))
+        left_val = np.nan
+        right_val = np.nan
+        if right_idx > 0:
+            left_val = float(numbers[candidates[right_idx - 1]])
+        if right_idx < candidates.size:
+            right_val = float(numbers[candidates[right_idx]])
+        if np.isfinite(left_val) and np.isfinite(right_val):
+            estimate[index] = (left_val + right_val) / 2.0
+        elif np.isfinite(left_val):
+            estimate[index] = left_val
+        elif np.isfinite(right_val):
+            estimate[index] = right_val
+    return estimate
 
 
 def natural_sort_key(path: Path) -> list[int | str]:
@@ -125,7 +176,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Rellena los huecos de Active Import/Export (o Read Value) con la "
-            "media de los vecinos reales y marca la columna imp"
+            "media de sus vecinos del mismo weekday/hora y marca la columna imp"
         )
     )
     parser.add_argument(
@@ -206,28 +257,12 @@ def apply_locf(
                 unfilled += missing.size
                 continue
 
-            # Vecinos reales más cercanos, buscando más allá si están vacíos.
             numbers = np.fromiter(
                 (to_float(value) for value in series), dtype=float, count=series.size
             )
-            before = np.searchsorted(real, missing, side="left") - 1
-            after = np.searchsorted(real, missing, side="right")
-            left = np.where(
-                before >= 0, numbers[real[np.maximum(before, 0)]], np.nan
-            )
-            right = np.where(
-                after < real.size,
-                numbers[real[np.minimum(after, real.size - 1)]],
-                np.nan,
-            )
 
-            estimate = np.full(missing.size, np.nan, dtype=float)
-            both = np.isfinite(left) & np.isfinite(right)
-            only_left = np.isfinite(left) & ~np.isfinite(right)
-            only_right = ~np.isfinite(left) & np.isfinite(right)
-            estimate[both] = (left[both] + right[both]) / 2.0
-            estimate[only_left] = left[only_left]
-            estimate[only_right] = right[only_right]
+            # Cualquier hueco: media de vecinos con mismo weekday/hora/minuto.
+            estimate = same_slot_estimate(numbers, real, missing, times[positions])
 
             filled_text = np.array(
                 [format_imputed(x) if np.isfinite(x) else "" for x in estimate],
