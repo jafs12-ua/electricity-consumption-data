@@ -1,8 +1,8 @@
 """Repara timestamps y completa años ISO con malla de 15 minutos."""
 
 # Ejemplo:
-#   python3 fix_timestamps.py ../Eslovaquia-dataset/csv_output -w 8 --limit-files 2
-#   # ruta               : CSV o carpeta a procesar (por defecto: ../Eslovaquia-dataset/csv_output)
+#   python3 fix_timestamps.py csv_output -w 8 --limit-files 2
+#   # ruta               : CSV o carpeta a procesar (por defecto: csv_output)
 #   # -w 8               : procesos en paralelo (por defecto: 8)
 #   # --limit-files 2    : solo los primeros 2 archivos, para pruebas
 #   # --min-days-pct     : % mínimo de días presentes (>= umbral) para completar años ISO (defecto: 75)
@@ -42,9 +42,7 @@ from apply_locf import (
 )
 
 
-DEFAULT_PATH = (
-    Path(__file__).resolve().parent.parent / "Eslovaquia-dataset" / "csv_output"
-)
+DEFAULT_PATH = Path("csv_output")
 STEP = pd.Timedelta(minutes=STEP_MINUTES)
 ISO_YEAR = None  # sin año forzado; se completan los que cumplan el umbral
 MIN_PRESENT_DAYS_PCT = 75.0
