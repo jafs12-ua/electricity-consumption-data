@@ -21,7 +21,6 @@ Referencia general de los datasets: `Info-datasets.pdf`.
 
 ```
 .
-├── <DATASET>/                  # datos (ignorados por git)
 ├── <DATASET>_SCRIPTS/          # scripts del dataset
 │   ├── run_pipeline.py         # (cuando existe) orquesta el flujo completo
 │   ├── ...                     # pasos de procesamiento
